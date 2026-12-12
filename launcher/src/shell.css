@@ -1565,3 +1565,13 @@ select:disabled {
 .card-title {
   letter-spacing: 0.02em;
 }
+
+.aura-intro {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+}
+.aura-intro strong { color: var(--accent); }
+.aura-intro p { margin: 4px 0 0; color: var(--fg-muted); font-size: 13px; }

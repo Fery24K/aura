@@ -8,6 +8,7 @@ import {
   advancedGroup,
   advancedGroups,
   advancedOverrideFields,
+  auraTabFields,
   autoCenterOptions,
   friendlyDescriptions,
   gameTabLaunchFields,
@@ -2176,6 +2177,17 @@ function drawSettingsTabContent(): void {
     resetBtn.hidden = settingsTab === 'game'
   }
 
+  if (settingsTab === 'aura') {
+    host.innerHTML = `
+      <div class="aura-intro">
+        <strong>Otimizações do AURA</strong>
+        <p>Feitas para placas NVIDIA GTX 16 (sem núcleos de ray tracing). Valem na próxima vez que o jogo abrir. Com tudo ligado, o jogo fica como o AURA foi testado.</p>
+      </div>
+      <div class="flat-rows">${auraTabFields.map(renderFieldByKey).join('')}</div>`
+    updateChrome()
+    return
+  }
+
   if (settingsTab === 'graphics') {
     host.innerHTML = `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
@@ -3305,6 +3317,9 @@ async function resetActiveSettingsTab(): Promise<void> {
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'aura') {
+    tabLabel = 'AURA'
+    launchChanged = resetKeys(auraTabFields)
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [

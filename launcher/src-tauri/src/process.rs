@@ -267,6 +267,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_SOFT_RT",
+    "LARP_SOFT_RT_MISS",
+    "LARP_RDNA1_AMBIENT",
+    "LARP_RDNA1_AMBIENT_SHADE",
+    "LARP_RDNA1_AMBIENT_REFLECT",
+    "LARP_RDNA1_AMBIENT_ALPHA",
+    "LARP_DYN_LOD",
+    "LARP_STREAM_KEEP_SMALL",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -495,6 +503,29 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
+    }
+    // AURA: the tuning aura.cmd used to set, now chosen in Settings -> AURA.
+    match launch.aura_ray_tracing.as_str() {
+        "full" => {
+            child.env("LARP_SOFT_RT", "1");
+            child.env("LARP_SOFT_RT_MISS", "1");
+        }
+        "off" => {}
+        _ => {
+            child.env("LARP_SOFT_RT_MISS", "1");
+        }
+    }
+    if launch.aura_interior_light {
+        child.env("LARP_RDNA1_AMBIENT", "0.85");
+        child.env("LARP_RDNA1_AMBIENT_SHADE", "0.85,0.35");
+        child.env("LARP_RDNA1_AMBIENT_REFLECT", "1.0");
+        child.env("LARP_RDNA1_AMBIENT_ALPHA", "0");
+    }
+    if launch.aura_auto_detail {
+        child.env("LARP_DYN_LOD", "15,19,0.6,0.8");
+    }
+    if launch.aura_keep_small {
+        child.env("LARP_STREAM_KEEP_SMALL", "128");
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());

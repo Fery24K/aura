@@ -70,6 +70,14 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// AURA: ray tracing on cards without RT cores: "light", "full" or "off".
+    pub aura_ray_tracing: String,
+    /// AURA: ambient light for interiors without RT.
+    pub aura_interior_light: bool,
+    /// AURA: detail distance that follows the frame rate.
+    pub aura_auto_detail: bool,
+    /// AURA: the stream budget leaves small categories (people) alone.
+    pub aura_keep_small: bool,
 }
 
 impl Default for LaunchOptions {
@@ -105,6 +113,10 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            aura_ray_tracing: "light".into(),
+            aura_interior_light: true,
+            aura_auto_detail: true,
+            aura_keep_small: true,
         }
     }
 }
