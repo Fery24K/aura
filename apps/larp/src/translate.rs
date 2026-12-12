@@ -944,30 +944,10 @@ pub fn prepare_shaders(
     // First pass: count the unique shader containers across all input paths
     // so we report accurate PROGRESS done/total counts, keeping only their
     // hashes.
-    // AURA: the scan reads every file of the game up to 2 GiB (hundreds of GB on some
-    // titles) before the first PROGRESS line, so it says how far it is: `SCAN <MB>/<MB>`.
     let mut seen: HashSet<blake3::Hash> = HashSet::new();
-    let files: Vec<(PathBuf, u64)> = paths
-        .iter()
-        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| {
-            let len = e.metadata().map_or(0, |m| m.len());
-            (len <= MAX_FILE).then(|| (e.into_path(), len))
-        })
-        .collect();
-    let scan_total = files.iter().map(|f| f.1).sum::<u64>() >> 20;
-    let mut scan_done = 0u64;
-    println!("SCAN 0/{scan_total}");
-    let _ = std::io::stdout().flush();
-    for (path, len) in &files {
-        each_container(std::slice::from_ref(path), |bytes| {
-            seen.insert(blake3::hash(&bytes));
-        });
-        scan_done += len;
-        println!("SCAN {}/{scan_total}", scan_done >> 20);
-        let _ = std::io::stdout().flush();
-    }
+    each_container(&paths, |bytes| {
+        seen.insert(blake3::hash(&bytes));
+    });
 
     let total = seen.len();
     println!("PROGRESS 0/{total}");
