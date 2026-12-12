@@ -33,3 +33,6 @@ node_modules/
 /logs/
 /saves/
 /storage/
+launcher/node_modules/
+launcher/dist/
+launcher/src-tauri/target/

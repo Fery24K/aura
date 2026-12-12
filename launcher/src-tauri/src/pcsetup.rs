@@ -482,7 +482,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     if !config.paths.shader_replace.as_os_str().is_empty() {
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let source_shaders = root.join("../shaders/replace") /* AURA: no build path in the binary */;
     [root.join("shader-replace"), source_shaders]
         .into_iter()
         .find(|p| p.is_dir())

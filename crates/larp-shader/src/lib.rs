@@ -110,15 +110,17 @@ pub fn soft_rt() -> bool {
     })
 }
 
-/// `LARP_SOFT_RT_MISS=1` (with [`soft_rt`]): every node test of a walk answers a miss, so
-/// every ray of the title's walks leaves the scene unblocked. Without host ray tracing
-/// nothing builds the title's structures, and a walk over their memory gives noise (white
-/// specks over sunlit ground, light through walls). Read once.
+/// `LARP_SOFT_RT_MISS=1`: every node test of a walk answers a miss, so every ray of the
+/// title's walks leaves the scene unblocked. Without host ray tracing nothing builds the
+/// title's structures, and a walk over their memory gives noise (white specks over sunlit
+/// ground, light through walls). With [`soft_rt`] every ray-traced program runs so (its
+/// cost stays: about 17 fps against 27 on a GTX 1660); without it, the "light" mode, the
+/// programs translated with host queries are dropped as the layer does with no host ray
+/// tracing, and only the few that keep their walks run, answering a miss. Read once.
 pub fn soft_rt_miss() -> bool {
     static MISS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MISS.get_or_init(|| {
-        soft_rt()
-            && std::env::var("LARP_SOFT_RT_MISS")
+        std::env::var("LARP_SOFT_RT_MISS")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }

@@ -38,21 +38,21 @@ export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: 'ember',
     backendPreset: 'ember',
-    name: 'Ember',
-    tagline: 'Dark volcanic charcoal & orange',
+    name: 'AURA',
+    tagline: 'Preto e verde AURA',
     scheme: 'dark',
     tokens: {
-      bg: '#0c0b0a',
-      'bg-elevated': '#141210',
-      surface: '#1c1917',
-      'surface-hover': '#26221f',
-      border: '#2a2522',
-      'border-strong': '#433b35',
-      fg: '#f5f2ee',
-      'fg-muted': '#a89f96',
-      'fg-subtle': '#736a62',
-      accent: '#f97316',
-      'accent-fg': '#140900',
+      bg: '#0a0c0a',
+      'bg-elevated': '#101410',
+      surface: '#161c17',
+      'surface-hover': '#1e261f',
+      border: '#232b24',
+      'border-strong': '#35443a',
+      fg: '#eef5f0',
+      'fg-muted': '#96a89b',
+      'fg-subtle': '#627366',
+      accent: '#22c55e',
+      'accent-fg': '#04140a',
       ok: '#4ade80',
       warn: '#fbbf24',
       danger: '#f87171',
@@ -271,5 +271,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* AURA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }
