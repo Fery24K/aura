@@ -63,6 +63,8 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
+    /// A program the ambient stand-in follows (`crate::ambient_rdna1`, AURA).
+    pub(crate) ambient: Option<crate::ambient_rdna1::Role>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
@@ -170,6 +172,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
+                ambient: if stage == "compute" { crate::ambient_rdna1::role(bytes) } else { None },
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -607,6 +610,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
+        ambient: None,
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),
@@ -702,6 +706,9 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    if larp_shader::soft_rt() {
+        return false;
+    }
     let [shader] = shaders else { return false };
     shader.is_builder_spilled()
 }
@@ -1300,7 +1307,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), ambient: None, builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

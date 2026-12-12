@@ -478,9 +478,228 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+
+/// AURA: whether the title's update's condition is hooked ([`asking`] runs every frame).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// AURA: the world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// nothing asked): the title's LOD start-up stores 1.0 over it and a subsystem init 0.0,
+/// so [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// AURA: where the title keeps that scale in the image (`0` until `apps/larp` installed it).
+static LOD_SCALE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// AURA: corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the title's update's condition is hooked (AURA).
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image (AURA).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for (AURA; `0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &std::sync::atomic::AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    if let Some(bits) = dyn_lod::tick(LOD_WANT.load(Ordering::Relaxed)) {
+        LOD_WANT.store(bits, Ordering::Relaxed);
+    }
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
+    }
+}
+
+/// Dynamic object detail distance (`LARP_DYN_LOD=low,high,min,max`, e.g.
+/// `15,19,0.25,0.75`): the world LOD scale [`lod_scale_once`] holds is made
+/// smaller while the title's frames run under `low` a second and larger,
+/// slowly, while they run over `high`, between `min` and `max`. The frames
+/// are counted here: [`asking`] runs once a frame of the world. Draws follow
+/// the scale (0.5 drew about a quarter fewer than 1.0 on a GTX 1660), so a
+/// heavy street costs distance of detail instead of frame rate.
+mod dyn_lod {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Frames counted over this long before each decision.
+    const WINDOW: Duration = Duration::from_secs(2);
+    /// A frame longer than this (a load, a pause, a menu) starts a new window.
+    const GAP: Duration = Duration::from_millis(400);
+
+    #[derive(Clone, Copy)]
+    struct Config {
+        low: f32,
+        high: f32,
+        min: f32,
+        max: f32,
+    }
+
+    struct Gov {
+        scale: f32,
+        last: Option<Instant>,
+        start: Option<Instant>,
+        frames: u32,
+        changes: u32,
+        /// The window's frame times (ms): its median decides, so the long
+        /// frames of a camera cut or a load inside the window do not.
+        times: Vec<f32>,
+    }
+
+    /// The lowest scale the governor holds, whatever `min` says: under 0.5
+    /// the title's characters fall to their coarsest models (and vanish in
+    /// cutscenes), the world around the camera thins out and streamed
+    /// models arrive late (AURA 1.0.1 and 1.0.2 at 0.25, 11/12).
+    const FLOOR: f32 = 0.5;
+
+    static GOV: Mutex<Option<Gov>> = Mutex::new(None);
+
+    fn config() -> Option<Config> {
+        static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let text = std::env::var("LARP_DYN_LOD").ok()?;
+            let v: Vec<f32> = text.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let c = match v.as_slice() {
+                [low, high, min, max] => Config { low: *low, high: *high, min: min.max(FLOOR), max: max.max(FLOOR) },
+                _ => {
+                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 15,19,0.25,0.75); off");
+                    return None;
+                }
+            };
+            let ok = c.low > 1.0 && c.high > c.low && c.min > 0.05 && c.max >= c.min;
+            if !ok {
+                tracing::warn!(value = %text, "LARP_DYN_LOD: out of range; off");
+                return None;
+            }
+            tracing::info!(
+                low = c.low, high = c.high, min = c.min, max = c.max,
+                "dynamic object detail distance: on (the world LOD scale follows the frame rate)"
+            );
+            Some(c)
+        })
+    }
+
+    /// One frame of the world: the scale to hold from now on, as f32 bits,
+    /// when the governor is on (`None` when it is off).
+    pub(super) fn tick(asked: u32) -> Option<u32> {
+        // Frames are counted only where the hold runs once a frame (the
+        // update's condition hooked), not from the half-second thread.
+        if !super::live() {
+            return None;
+        }
+        let c = config()?;
+        let now = Instant::now();
+        let mut slot = GOV.lock().unwrap_or_else(|e| e.into_inner());
+        let g = slot.get_or_insert_with(|| {
+            let from = if asked == 0 { c.max } else { f32::from_bits(asked) };
+            Gov { scale: from.clamp(c.min, c.max), last: None, start: None, frames: 0, changes: 0, times: Vec::new() }
+        });
+        let since = g.last.map(|last| now.duration_since(last));
+        let gap = since.is_none_or(|d| d > GAP) ;
+        g.last = Some(now);
+        if gap {
+            g.start = Some(now);
+            g.frames = 0;
+            g.times.clear();
+            return Some(g.scale.to_bits());
+        }
+        g.frames += 1;
+        if let Some(d) = since {
+            g.times.push(d.as_secs_f32() * 1000.0);
+        }
+        let start = *g.start.get_or_insert(now);
+        let elapsed = now.duration_since(start);
+        if elapsed < WINDOW {
+            return Some(g.scale.to_bits());
+        }
+        let mean_fps = g.frames as f32 / elapsed.as_secs_f32();
+        g.times.sort_by(f32::total_cmp);
+        let median_ms = g.times.get(g.times.len() / 2).copied().unwrap_or(0.0);
+        let fps = if median_ms > 0.0 { 1000.0 / median_ms } else { mean_fps };
+        g.times.clear();
+        g.start = Some(now);
+        g.frames = 0;
+        let was = g.scale;
+        let next = if fps < c.low {
+            // Far under: a bigger step down, never past the floor.
+            let step = if fps < c.low - 3.0 { 0.87 } else { 0.93 };
+            (was * step).max(c.min)
+        } else if fps > c.high {
+            (was * 1.08).min(c.max)
+        } else {
+            was
+        };
+        if (next - was).abs() > 1e-4 {
+            g.scale = next;
+            g.changes += 1;
+            if g.changes <= 30 || g.changes % 25 == 0 {
+                tracing::info!(
+                    fps = format_args!("{fps:.1}"),
+                    from = format_args!("{was:.3}"),
+                    to = format_args!("{next:.3}"),
+                    changes = g.changes,
+                    "dynamic object detail distance"
+                );
+            }
+        }
+        Some(g.scale.to_bits())
+    }
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -755,6 +974,9 @@ pub unsafe fn applying(block: *mut u8) {
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -993,6 +1215,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

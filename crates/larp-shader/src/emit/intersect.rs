@@ -184,11 +184,20 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let miss = crate::soft_rt_miss();
+        let boxes = if miss {
+            [bvh::NONE; 4].map(|w| self.s.m.i32(w))
+        } else {
+            self.bvh_boxes(at, kind, &ray, sort)
+        };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = if miss {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        } else {
+            self.bvh_triangle(at, kind, &ray)
+        };
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;

@@ -255,11 +255,35 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = if keep_small_categories(c[0]) {
+                c[0]
+            } else {
+                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+            };
             at.write_volatile(c[1]);
         }
     }
     Some(categories)
+}
+
+/// AURA: whether a category whose own budget is `own` bytes keeps it when
+/// the budgets are lowered: those of at most `LARP_STREAM_KEEP_SMALL` MB
+/// (unset or 0: none, every category in the ratio). On a GTX 1660 at
+/// 1700 MB the nine small ones went from 16 to 100 MB to 43% of that, and
+/// the people of a cutscene's new place stayed at their plainest models
+/// (no faces, no textures; run of 11/12); the large one (1029 MB) is
+/// still lowered.
+fn keep_small_categories(own: u64) -> bool {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("LARP_STREAM_KEEP_SMALL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(1024)
+            << 20
+    });
+    max != 0 && own <= max
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

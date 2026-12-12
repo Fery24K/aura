@@ -731,6 +731,10 @@ impl Plan {
 /// without substitution, whose resources `native` describes): `None` when the program is not
 /// listed; otherwise the plan, or the name of the first check that failed.
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<Plan, String>> {
+    // AURA: in software ray tracing the title's walks run as translated.
+    if crate::soft_rt() {
+        return None;
+    }
     let entry = TABLE.iter().find(|e| e.hash == hash)?;
     Some(check_all(entry, native, p))
 }
