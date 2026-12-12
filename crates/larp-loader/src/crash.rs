@@ -361,6 +361,10 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if unsafe { step_over_stall_break(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
@@ -592,6 +596,53 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// Title `int3`s that are only a break for a debugger, after which the title's own code returns
+/// as if nothing happened (`int3; jmp short`). `b99f876b74d4a77f+0x2279daa`: when three or more
+/// frames in a row were slow and none of the jobs it lists explains it, the title's frame-stall
+/// watchdog breaks, then jumps to its normal return. On a console with no debugger attached
+/// nothing happens; here the break ended the game (0x80000003) on 6 and 8 GB cards (GTX 1660,
+/// RTX 2060, RTX 3050, RTX 4060), which stall that way while streaming is refused. From Darner
+/// ab62c47 (TrustNo1), GPL-3.0.
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("-image-b99f876b74d4a77f", "+0x2279daa")];
+
+/// Whether `site` (`module+0xoffset`, [`module_of`]) is one of [`ALWAYS_STEPPED_OVER`], with the
+/// short jump after its `int3` (`next`) that makes it only a break.
+fn always_stepped_over(site: &str, next: u8) -> bool {
+    next == 0xeb
+        && ALWAYS_STEPPED_OVER.iter().any(|(image, offset)| site.contains(image) && site.ends_with(offset))
+}
+
+/// Steps over a breakpoint at one of [`ALWAYS_STEPPED_OVER`]'s sites, as a debugger would, and
+/// says so once.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn step_over_stall_break(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    // The int3 the exception names; Rip may already be past it.
+    let at = record.ExceptionAddress as usize;
+    if at == 0 || (at & 0xfff) == 0xfff {
+        return false;
+    }
+    // SAFETY: the CPU just fetched the int3 at `at`; the byte after it is on the same page.
+    let code = unsafe { std::ptr::read_volatile(at as *const [u8; 2]) };
+    if code[0] != 0xcc {
+        return false;
+    }
+    let Some(site) = module_of(at) else { return false };
+    if !always_stepped_over(&site, code[1]) {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("larp: the title's frame-stall break (int3) at {site} was stepped over, as a debugger would"));
+    context.Rip = at as u64 + 1;
+    true
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
@@ -657,5 +708,18 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod stall_break_tests {
+    #[test]
+    fn the_frame_stall_break_is_always_stepped_over() {
+        use super::always_stepped_over;
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", 0xeb));
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f-p2f9ea84c.dll+0x2279daa", 0xeb));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", 0xe8));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x3e42541", 0xeb));
+        assert!(!always_stepped_over("larp-image-0000000000000000.dll+0x2279daa", 0xeb));
     }
 }
