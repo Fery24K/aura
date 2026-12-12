@@ -1933,6 +1933,20 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
 /// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
 /// [`effective_compile_slots`]).
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
+
+/// AURA: the free physical RAM under which bulk compilation is throttled:
+/// `LARP_COMPILE_RAM_LOW_MB` (default [`COMMIT_LOW_BYTES`]). A 16 GB PC with
+/// the game open sits near 2 GB free, so the default held it at two
+/// workers for the whole first compile.
+fn phys_low_bytes() -> u64 {
+    static LOW: OnceLock<u64> = OnceLock::new();
+    *LOW.get_or_init(|| {
+        std::env::var("LARP_COMPILE_RAM_LOW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(COMMIT_LOW_BYTES, |mb| mb.clamp(256, 8192) << 20)
+    })
+}
 /// The workers that keep compiling while memory headroom is low.
 const THROTTLED_WORKERS: usize = 2;
 
@@ -1972,7 +1986,7 @@ fn wait_for_commit_headroom(worker: usize) {
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    if !already && commit >= COMMIT_LOW_BYTES && phys >= phys_low_bytes() {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
@@ -1983,7 +1997,7 @@ fn wait_for_commit_headroom(worker: usize) {
             "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while (commit < RESUME_BYTES || phys < phys_low_bytes() + (1 << 30)) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
