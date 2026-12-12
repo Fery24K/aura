@@ -665,7 +665,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? `AURA (VODKA v${boot?.appVersion ?? ''}) · Quick settings save automatically and apply when the game starts.`
-        : 'Two steps: point AURA at the game and at vodka.exe. Everything else is set up for you.'
+        : 'Two steps: point AURA at the game and at aura.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -1046,19 +1046,19 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
           <div class="step-copy">
-            <strong>Choose your game folder</strong>
+            <strong>Select game_scarlett_master.exe</strong>
             <small class="${pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
               step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : 'Folder containing game_scarlett_master.exe',
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
-            ${icons.folder}<span>${step1Done ? 'Change' : 'Choose Folder'}</span>
+            ${icons.folder}<span>${step1Done ? 'Change' : 'Select'}</span>
           </button>
         </li>
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate vodka.exe</strong>
+            <strong>Locate aura.exe</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
             )}</small>
@@ -2465,7 +2465,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure vodka.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure aura.exe first to inspect runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -2479,7 +2479,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure vodka.exe to set runtime directory')}</span>
+            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure aura.exe to set runtime directory')}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -2978,6 +2978,24 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
 }
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
+  // AURA: the game is chosen by its executable, game_scarlett_master.exe; its folder is kept.
+  if (key === 'gameDir') {
+    const chosen = await open({
+      title: 'Select game_scarlett_master.exe',
+      directory: false,
+      multiple: false,
+      defaultPath: config.paths.gameDir || undefined,
+      filters: [{ name: 'game_scarlett_master.exe', extensions: ['exe'] }],
+    })
+    if (typeof chosen !== 'string') return
+    const name = chosen.split(/[\\/]/).pop() ?? ''
+    if (name.toLowerCase() !== 'game_scarlett_master.exe') {
+      setNotice(`That is ${name}. Select game_scarlett_master.exe, in the game's folder.`, true)
+      return
+    }
+    await changePath(key, chosen.slice(0, chosen.length - name.length - 1))
+    return
+  }
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
   const current = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
@@ -4348,7 +4366,7 @@ function mountShell(): void {
         <aside class="rail" aria-label="Launcher navigation">
           <div class="wordmark" data-tauri-drag-region aria-label="AURA">
             <span class="wordmark-name" data-tauri-drag-region>AURA</span>
-            <span class="wordmark-by" data-tauri-drag-region>on VODKA 0.6.0</span>
+            <span class="wordmark-by" data-tauri-drag-region>Fork do VODKA</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
