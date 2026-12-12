@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA launcher shell: Downhill Revived's layout on VODKA's ember palette.
+ * AURA launcher shell (based on VODKA's), with the AURA skin at the end.
  *
  * Loaded after style.css and layered over it. Every colour below comes from
  * the 14 theme tokens (theme.css / Palette Studio), so all presets, light ones
@@ -1481,4 +1481,87 @@ select:disabled {
 .runtime-tag.setup-tag-ok {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+/* ---------------------------------------------------------------------------
+ * AURA skin: its own look over the shared layout
+ * ------------------------------------------------------------------------ */
+
+:root {
+  --r: 11px;
+  --r-in: 8px;
+  --radius-md: 14px;
+  --aura-glow: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.rail {
+  background:
+    radial-gradient(120% 60% at 0% 0%, var(--aura-glow), transparent 60%),
+    var(--frame);
+  border-right: 1px solid var(--line);
+}
+
+.wordmark {
+  gap: 8px;
+  padding: 10px 10px 28px;
+}
+
+.wordmark-name {
+  font-style: normal;
+  font-weight: 800;
+  font-stretch: 125%;
+  font-size: 32px;
+  letter-spacing: 0.18em;
+  background: linear-gradient(100deg, var(--fg) 10%, var(--accent-hi) 55%, var(--accent) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 14px var(--aura-glow));
+}
+
+.wordmark-by {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 999px;
+  padding: 2px 9px;
+  letter-spacing: 0.14em;
+}
+
+.nav-item {
+  position: relative;
+}
+
+.nav-item[aria-selected="true"] {
+  background: linear-gradient(90deg, var(--accent-soft), transparent 85%);
+  color: var(--fg);
+}
+
+.nav-item[aria-selected="true"]::before {
+  display: block;
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+
+.nav-item[aria-selected="true"] > svg {
+  color: var(--accent);
+}
+
+.nav-pill {
+  border-radius: 999px;
+}
+
+.card-head {
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line));
+}
+
+.card-title {
+  letter-spacing: 0.02em;
 }

@@ -230,7 +230,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop VODKA before installing an update"
+                "Stop AURA before installing an update"
             );
             updater::install_and_restart(&app, &state.base, &larp_exe)
         })())
