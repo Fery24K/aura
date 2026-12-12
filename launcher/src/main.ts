@@ -2183,7 +2183,23 @@ function drawSettingsTabContent(): void {
         <strong>Otimizações do AURA</strong>
         <p>Feitas para placas NVIDIA GTX 16 (sem núcleos de ray tracing). Valem na próxima vez que o jogo abrir. Com tudo ligado, o jogo fica como o AURA foi testado.</p>
       </div>
-      <div class="flat-rows">${auraTabFields.map(renderFieldByKey).join('')}</div>`
+      <div class="flat-rows">${auraTabFields.map(renderFieldByKey).join('')}</div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Corrigir crash NVIDIA</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Heap de shaders do driver NVIDIA</span>
+              </div>
+              <p class="setting-desc"><b>Apenas para placas NVIDIA de 6 a 10 GB.</b> Corrige o crash 0x887A0005 (o jogo fecha com "perda de dispositivo"): aumenta o espaço que o driver NVIDIA reserva para shaders no perfil do aura.exe. Rode uma vez; o Windows pede permissão de administrador. Fica salvo no driver, não precisa repetir.</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm primary" data-process="profile">${icons.spark}<span>Corrigir</span></button>
+            </div>
+          </div>
+        </div>
+      </div>`
     updateChrome()
     return
   }
@@ -2233,7 +2249,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>aura nvprofile</code> (may ask for admin rights).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
