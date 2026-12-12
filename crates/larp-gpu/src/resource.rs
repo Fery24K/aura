@@ -2377,6 +2377,11 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {
                     pooled.set(true);
+                    // AURA (clancy-larp 6944a2d): a placed member is initialised whole
+                    // ahead of its first use.
+                    if matches!(place, crate::poolheap::Where::Placed(..)) && crate::poolheap::init_on() {
+                        crate::poolheap::to_init(&t, state as u32);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {

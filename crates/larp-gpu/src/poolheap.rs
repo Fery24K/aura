@@ -222,6 +222,45 @@ pub(crate) fn refused() {
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
+/// `LARP_ALIAS_INIT` (on; `0` turns it off): each texture placed in the pool's heap is
+/// initialised (a barrier from the undefined layout to the one it was made in, with the
+/// discard flag) on the graphics queue ahead of the first submission after it was made
+/// ([`to_init`], `crate::host` `pool_init_send`). D3D12 asks it of a placed target or depth
+/// texture before its first use; a committed one comes ready. The title, whose pool memory
+/// on the console needs nothing of the sort, takes a target into use at its first frame with
+/// no discard. On cards under 10 GB (the pool shared) the card was lost at the world's first
+/// frames in 12 of 62 runs without it and 0 of 25 with it, the frame times alike.
+/// From clancy-larp 6944a2d / 848fdc1 (ka1qux), GPL-3.0.
+pub(crate) fn init_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_ALIAS_INIT").as_deref().map(str::trim) != Ok("0");
+        if !on {
+            tracing::info!("alias pool: members placed in its heap are not initialised ahead of their first use (LARP_ALIAS_INIT=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Textures placed in the pool's heap and not initialised yet, with the host layout each
+/// was made in ([`init_on`]).
+static TO_INIT: std::sync::Mutex<Vec<(ID3D12Resource, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Texture `texture`, just placed in the pool's heap in host layout `layout`, is
+/// initialised ahead of the next submission ([`init_on`]).
+pub(crate) fn to_init(texture: &ID3D12Resource, layout: u32) {
+    TO_INIT.lock().unwrap_or_else(|e| e.into_inner()).push((texture.clone(), layout));
+}
+
+/// The textures [`to_init`] gave since the last call.
+pub(crate) fn take_to_init() -> Vec<(ID3D12Resource, u32)> {
+    let mut all = TO_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return Vec::new();
+    }
+    std::mem::take(&mut *all)
+}
+
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);

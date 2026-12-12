@@ -362,6 +362,24 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+/// The barrier that initialises every subresource of `texture`, a texture
+/// placed in the alias pool's heap and not used yet, in host layout `layout`,
+/// the one it was made in: from the undefined layout with the discard flag
+/// (`crate::poolheap::init_on`). From clancy-larp 6944a2d (ka1qux), GPL-3.0.
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    use windows::core::Interface;
+    // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (d3d12.h).
+    const DISCARD: u32 = 0x1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
