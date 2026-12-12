@@ -3939,6 +3939,10 @@ impl State {
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
+                // AURA: a ray-traced pass left out in software ray tracing (`LARP_SOFT_RT_SKIP`).
+                if crate::rt::soft_skipped(&stage.shader.hash, stage.shader.container()) {
+                    return false;
+                }
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]

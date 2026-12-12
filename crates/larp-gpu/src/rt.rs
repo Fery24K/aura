@@ -2175,6 +2175,75 @@ pub(crate) fn walks_unbuilt(hash: &str) {
     }
 }
 
+/// AURA: a compute program's name as its container gives it (`CS_Entry_1234abcd_Wrapped`,
+/// with its pass first where the container has one: `pass:CS_...`), if it has one.
+pub(crate) fn program_name(container: &[u8]) -> Option<String> {
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let at = (0..container.len().saturating_sub(3))
+        .find(|&i| &container[i..i + 3] == b"CS_" && (i == 0 || !is_name(container[i - 1])))?;
+    let mut start = at;
+    if start > 0 && container[start - 1] == b':' {
+        start -= 1;
+        while start > 0 && is_name(container[start - 1]) {
+            start -= 1;
+        }
+    }
+    let mut end = at;
+    while end < container.len() && is_name(container[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&container[start..end]).ok().map(str::to_owned)
+}
+
+/// AURA: the ray-traced passes software ray tracing leaves out (`LARP_SOFT_RT_SKIP`: a comma
+/// list of parts of a program's name or the start of its hash, case ignored). Read once.
+fn soft_skip_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        if !larp_shader::soft_rt() {
+            return Vec::new();
+        }
+        let list: Vec<String> = std::env::var("LARP_SOFT_RT_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(skip = ?list, "AURA software ray tracing: passes left out (LARP_SOFT_RT_SKIP)");
+        }
+        list
+    })
+}
+
+/// AURA: whether a program that walks the console's structures (in software ray tracing) is
+/// left out, its dispatches dropped. Each program is named in the log once, with the answer,
+/// so the list can be made from a run's log.
+pub(crate) fn soft_skipped(hash: &str, container: &[u8]) -> bool {
+    if !larp_shader::soft_rt() {
+        return false;
+    }
+    static SEEN: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if let Some(&skip) = seen.get(hash) {
+        return skip;
+    }
+    let name = program_name(container);
+    let lower = name.as_deref().unwrap_or("").to_ascii_lowercase();
+    let skip = soft_skip_list()
+        .iter()
+        .any(|p| hash.starts_with(p.as_str()) || (!lower.is_empty() && lower.contains(p.as_str())));
+    tracing::info!(
+        hash,
+        name = name.as_deref().unwrap_or("?"),
+        skipped = skip,
+        "AURA software ray tracing: a ray-traced pass"
+    );
+    seen.insert(hash.to_owned(), skip);
+    skip
+}
+
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
 #[cfg(feature = "diagnostics")]
 static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());

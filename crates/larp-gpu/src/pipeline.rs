@@ -221,6 +221,11 @@ impl Translated {
 }
 
 impl Shader {
+    /// The console container's bytes (AURA: read for its program name, `crate::rt::soft_skipped`).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {

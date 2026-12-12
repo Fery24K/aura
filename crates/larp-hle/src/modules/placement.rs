@@ -237,6 +237,8 @@ enum Mode {
     Fast,
     Title,
     Free,
+    /// AURA: one processor of each physical core (Hyper-Threading siblings left free).
+    Physical,
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -246,6 +248,7 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("physical") => Mode::Physical,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
                 tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
@@ -340,7 +343,43 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => chosen(),
+        Mode::Physical => physical(),
+        _ => None,
+    })
+}
+
+/// AURA (`LARP_CORES=physical`): the first processor of each physical core, inside what the
+/// process may use, so two of the title's or the layer's frame threads never share a core
+/// through Hyper-Threading while another core idles. `None` without siblings to leave.
+fn physical() -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    }
+    let Ok(cores) = classed_cores() else {
+        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        return None;
+    };
+    let wanted = cores
+        .iter()
+        .map(|core| core.1 & allowed as u64)
+        .filter(|&mask| mask != 0)
+        .fold(0u64, |all, mask| all | (mask & mask.wrapping_neg()));
+    if wanted == 0 || wanted == allowed as u64 || wanted.count_ones() < 4 {
+        tracing::info!(processors = listed(allowed as u64), "thread placement: LARP_CORES=physical, no siblings to leave; nothing is bound");
+        return None;
+    }
+    tracing::info!(
+        bound = listed(wanted),
+        free = listed(allowed as u64),
+        "thread placement: LARP_CORES=physical, one processor of each core (AURA)"
+    );
+    Some(wanted as usize)
 }
 
 fn chosen() -> Option<usize> {
