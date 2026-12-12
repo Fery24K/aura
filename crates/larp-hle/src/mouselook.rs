@@ -490,7 +490,7 @@ fn start_raw_input_thread() {
     STARTED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let spawned = std::thread::Builder::new()
-            .name("vodka-raw-mouse".into())
+            .name("aura-raw-mouse".into())
             .spawn(move || {
                 use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
                 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -508,7 +508,7 @@ fn start_raw_input_thread() {
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
-                let class_name: Vec<u16> = "VodkaRawMouseInput\0".encode_utf16().collect();
+                let class_name: Vec<u16> = "AuraRawMouseInput\0".encode_utf16().collect();
                 // SAFETY: null requests the current executable's HMODULE.
                 let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
                 let wc = WNDCLASSEXW {
