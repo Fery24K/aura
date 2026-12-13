@@ -140,6 +140,23 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+/// AURA: the pipelines drawn in earlier runs are made by this run's draws anyway, at the
+/// moment the draw waits for them: loading them ahead takes no more memory in the end, only
+/// sooner. So only the commit headroom (what can still be committed, the page file included)
+/// gates them, as larp 1.3.1, Darner and clancy-larp gate all of theirs, with a small floor
+/// of physical memory left as a guard. Gated on physical memory too, a 16 GB PC (867 MB
+/// physically free at the start, 26 GB of commit left) stopped preloading them at once, and
+/// 49 of them were made in play: 62 ms each at the median, 278 at most, 4.5 s in eight
+/// minutes, each a stop of the picture.
+const DRAWN_PHYSICAL_GUARD_BYTES: u64 = 256 << 20;
+
+fn drawn_headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
+    match headroom {
+        Some((commit, phys)) => commit >= floor && phys >= DRAWN_PHYSICAL_GUARD_BYTES,
+        None => true,
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -193,7 +210,12 @@ fn preload_allowed_for(tier: u8) -> bool {
     const SAMPLE_STRIDE: u64 = 32;
     if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
         let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
+        let allowed = if tier == TIER_DRAWN {
+            drawn_headroom_allows_preload(headroom, floor)
+        } else {
+            headroom_allows_preload(headroom, floor)
+        };
+        if !allowed {
             if !exhausted.swap(true, Ordering::Relaxed) {
                 let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
                 tracing::info!(
@@ -2450,5 +2472,9 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        // AURA: pipelines drawn before are gated on commit, with a small physical guard.
+        assert!(drawn_headroom_allows_preload(Some((26 * GIB, GIB * 3 / 4)), PRELOAD_DRAWN_FLOOR_BYTES));
+        assert!(!drawn_headroom_allows_preload(Some((GIB, 8 * GIB)), PRELOAD_DRAWN_FLOOR_BYTES));
+        assert!(!drawn_headroom_allows_preload(Some((26 * GIB, 128 << 20)), PRELOAD_DRAWN_FLOOR_BYTES));
     }
 }
