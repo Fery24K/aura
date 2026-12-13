@@ -340,10 +340,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Sprint", about: "Sprint key while moving on foot or swimming (uses SprintMode: tap/holda/click/hold). Default Shift, tapping A as the pad's full sprint does.", default_text: "Shift" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: jog when held, confirm in menus (Enter by default; Shift is Sprint).", default_text: "Enter" },
     ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button (reload, cancel/back).", default_text: "R, Backspace" },
     ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).", default_text: "Space, X" },
     ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
@@ -404,11 +404,11 @@ MoveUp = W
 MoveDown = S
 MoveLeft = A
 MoveRight = D
-Sprint = none
+Sprint = Shift
 SprintMode = tap
 RT = Mouse1
 LT = Mouse2
-A = Shift, Enter
+A = Enter
 B = R, Backspace
 X = Space, X
 Y = F
@@ -2482,7 +2482,9 @@ mod tests {
         assert!(parsed.vehicle.keyboard_driving);
         assert_eq!(parsed.vehicle.auto_center, AutoCenterMode::Auto);
         assert_eq!(parsed.sprint_mode, SprintMode::TapA);
-        assert!(parsed.sprint.is_empty());
+        // Shift is Sprint by default (A tapped while moving), A is Enter (AURA).
+        assert_eq!(parsed.sprint, vec![0x10]);
+        assert!(!parsed.buttons.iter().any(|&(vk, bit)| vk == 0x10 && bit == A));
         assert_eq!(parsed.focus, vec![0x14, 5]);
         assert_eq!(parsed.aircraft_yaw_left, b'Q');
         assert_eq!(parsed.aircraft_yaw_right, b'E');
