@@ -2795,6 +2795,11 @@ struct ProxyCounts {
 
 static PROXY: Mutex<Option<ProxyCounts>> = Mutex::new(None);
 
+/// Whether the proxies are on (`crate::dlssfg` reads the camera for them then).
+pub(crate) fn proxy_wanted() -> bool {
+    proxy_on()
+}
+
 fn proxy_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2817,6 +2822,7 @@ fn proxy_note(count: u64, descs: u64, stride: u64, rehydrate: bool) {
     for i in 0..count {
         let d = descs + i * stride;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        proxy_send(dest, d + 8);
         match job(dest, d + 8) {
             Some(job) => {
                 let triangles: u64 = job
@@ -2865,11 +2871,63 @@ fn proxy_note(count: u64, descs: u64, stride: u64, rehydrate: bool) {
     }
 }
 
+/// Phase 2a ([`crate::rtproxy`]): the structure at `dest` (inputs at `inputs`) as the title
+/// describes it, for the voxel grid's thread: a bottom level's geometries (title addresses, the
+/// transforms read now), or a top level's instance array copied now (at most every
+/// [`crate::rtproxy::TOP_EVERY_MS`]).
+fn proxy_send(dest: u64, inputs: u64) {
+    let Ok(h) = header(inputs) else { return };
+    if h.count == 0 {
+        return;
+    }
+    if h.top {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if last != 0 && now - last < crate::rtproxy::TOP_EVERY_MS {
+            return;
+        }
+        LAST_MS.store(now, Ordering::Relaxed);
+        let count = h.count.min(1 << 16) as usize;
+        let mut instances = vec![[0u32; 16]; count];
+        // SAFETY: plain data of that many bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(instances.as_mut_ptr().cast::<u8>(), count * 64) };
+        if crate::host::read_title(h.descs as *const u8, bytes) {
+            crate::rtproxy::top(instances);
+        }
+        return;
+    }
+    let mut geos = Vec::new();
+    for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+        let Ok(d) = describe(h.descs + i * 56, 0) else { continue };
+        let transform = (d.transform != 0)
+            .then(|| read::<[u32; 12]>(d.transform))
+            .flatten()
+            .map(|m| m.map(f32::from_bits));
+        geos.push(crate::rtproxy::Geo {
+            vb: d.vb,
+            vformat: d.vertex_format,
+            stride: d.stride,
+            vertices: d.vertices,
+            ib: d.ib,
+            iformat: d.index_format,
+            indices: d.indices,
+            swap: d.swap,
+            transform,
+        });
+    }
+    if !geos.is_empty() {
+        crate::rtproxy::bottom(dest, geos);
+    }
+}
+
 /// The structure memory at `at` was given back by the title: its bottom level leaves the count.
 fn proxy_freed(at: u64) {
     if !proxy_on() {
         return;
     }
+    crate::rtproxy::freed(at);
     if let Some(p) = PROXY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         p.bottoms.remove(&at);
     }
@@ -2880,6 +2938,7 @@ fn proxy_released(from: u64, to: u64) {
     if !proxy_on() {
         return;
     }
+    crate::rtproxy::released(from, to);
     if let Some(p) = PROXY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         p.bottoms.retain(|&at, _| at < from || at >= to);
     }
@@ -2911,6 +2970,7 @@ pub(crate) fn proxy_report() {
         their_triangles = live_tris,
         "ray tracing proxies (phase 1): the title's structures since the last line"
     );
+    crate::rtproxy::report();
     (p.tops, p.instances, p.most_instances, p.builds_bottom, p.rehydrates, p.triangles_built, p.geometries, p.refused) =
         (0, 0, 0, 0, 0, 0, 0, 0);
 }

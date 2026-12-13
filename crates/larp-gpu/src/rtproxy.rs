@@ -1,0 +1,619 @@
+//! AURA: the raster proxies of ray tracing, phase 2a: a voxel grid of the title's scene, made on
+//! the CPU from the structures it describes ([`crate::rt`]'s `proxy_note`), on a card without
+//! inline ray queries (`LARP_SOFT_RT`, tier under 1.1).
+//!
+//! Each bottom level the title builds or rehydrates is read once (its vertices and indices from
+//! title memory, the console's packed indices and quantised positions decoded as the host build
+//! decodes them) and kept as the set of [`CELL`]-sized cells its triangles touch, in its own
+//! space. Each top level (at most every [`TOP_EVERY_MS`]) places its instances' cells in a grid
+//! of [`NX`] x [`NY`] x [`NZ`] cells about the camera. Everything is done by one thread of ours,
+//! below normal priority, from copies taken at the title's calls: the title's threads only copy
+//! the descriptions (a few hundred bytes a structure, the instance array at most five times a
+//! second). Nothing is recorded on the GPU yet and nothing the title sees changes: the grid is
+//! counted in the log and, with `LARP_RT_PROXY_DUMP=<folder>`, written there every
+//! [`DUMP_EVERY_S`] seconds (at most [`DUMP_MOST`] files), to be checked against the scene.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+/// A cell's edge, in the title's world units (metres).
+pub(crate) const CELL: f32 = 0.5;
+/// The grid's cells: 64 x 64 m across, 32 m high (the title's world is Z up).
+const NX: usize = 128;
+const NY: usize = 128;
+const NZ: usize = 64;
+/// Top levels are placed at most this often.
+pub(crate) const TOP_EVERY_MS: u64 = 200;
+const DUMP_EVERY_S: u64 = 20;
+const DUMP_MOST: u64 = 30;
+/// The cells kept over all bottom levels, at most (4 bytes each).
+const MOST_CELLS: u64 = 16 << 20;
+/// A bottom level's cells span at most 2048 x 2048 x 1024 cells of its own space.
+const SPAN: [i64; 3] = [2048, 2048, 1024];
+
+/// One geometry of a bottom level as the title describes it (title addresses).
+pub(crate) struct Geo {
+    pub vb: u64,
+    pub vformat: u32,
+    pub stride: u64,
+    pub vertices: u32,
+    pub ib: u64,
+    pub iformat: u32,
+    pub indices: u32,
+    pub swap: bool,
+    /// The geometry's 3x4 transform (rows), as read at the call.
+    pub transform: Option<[f32; 12]>,
+}
+
+enum Msg {
+    Bottom(u64, Vec<Geo>),
+    Top(Vec<[u32; 16]>),
+    Freed(u64),
+    Released(u64, u64),
+}
+
+/// A bottom level's cells in its own space: `min` the lowest cell, each of `cells` x | y << 11 |
+/// z << 22 from it; its bounds' centre and radius in its own space.
+struct Bottom {
+    min: [i32; 3],
+    cells: Vec<u32>,
+    triangles: u64,
+    centre: [f32; 3],
+    radius: f32,
+}
+
+static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
+static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
+
+/// Counts for the log line ([`report`]).
+static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+const C_BOTTOMS: usize = 0;
+const C_TRIANGLES: usize = 1;
+const C_CELLS_KEPT: usize = 2;
+const C_SKIPPED_FORMAT: usize = 3;
+const C_UNREADABLE: usize = 4;
+const C_DROPPED: usize = 5;
+const C_FILLS: usize = 6;
+const C_FILL_US: usize = 7;
+const C_OCCUPIED: usize = 8;
+const C_PLACED: usize = 9;
+const C_NO_CAMERA: usize = 10;
+const C_BOTTOM_US: usize = 11;
+const C_KNOWN: usize = 12;
+const C_OVER_SPAN: usize = 13;
+const C_MISSING: usize = 14;
+const C_FULL: usize = 15;
+
+fn sender() -> Option<&'static SyncSender<Msg>> {
+    TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Msg>(8192);
+        match std::thread::Builder::new().name("aura-rt-proxy".into()).spawn(move || worker(rx)) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "ray tracing proxies: the grid's thread could not start");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn send(m: Msg) {
+    if let Some(tx) = sender() {
+        match tx.try_send(m) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                C[C_DROPPED].fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+pub(crate) fn bottom(dest: u64, geos: Vec<Geo>) {
+    send(Msg::Bottom(dest, geos));
+}
+
+pub(crate) fn top(instances: Vec<[u32; 16]>) {
+    send(Msg::Top(instances));
+}
+
+pub(crate) fn freed(at: u64) {
+    send(Msg::Freed(at));
+}
+
+pub(crate) fn released(from: u64, to: u64) {
+    send(Msg::Released(from, to));
+}
+
+/// The title's camera matrix for the frame (rows right, up, back, position), from the thread
+/// that records its upscaler dispatch.
+pub(crate) fn note_camera(matrix: [[f32; 4]; 4]) {
+    *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrix);
+}
+
+fn worker(rx: Receiver<Msg>) {
+    #[cfg(windows)]
+    // SAFETY: lowers this thread's own priority.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let mut bottoms: HashMap<u64, Arc<Bottom>> = HashMap::new();
+    let mut kept: u64 = 0;
+    let mut grid = vec![0u64; NX * NY * NZ / 64];
+    let dump = std::env::var_os("LARP_RT_PROXY_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    if let Some(d) = &dump {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut dumped = 0u64;
+    let mut last_dump: Option<Instant> = None;
+    while let Ok(m) = rx.recv() {
+        match m {
+            Msg::Bottom(dest, geos) => {
+                let began = Instant::now();
+                let triangles: u64 = geos.iter().map(|g| u64::from(if g.iformat != 0 { g.indices } else { g.vertices }) / 3).sum();
+                // A bottom level rebuilt with as many triangles (a character's or a vehicle's,
+                // each frame) keeps its cells: its shape in its own space barely moves.
+                if bottoms.get(&dest).is_some_and(|b| b.triangles == triangles) {
+                    continue;
+                }
+                if kept >= MOST_CELLS {
+                    C[C_FULL].fetch_add(1, Relaxed);
+                    continue;
+                }
+                if let Some(b) = voxelise(&geos) {
+                    kept += b.cells.len() as u64;
+                    C[C_BOTTOMS].fetch_add(1, Relaxed);
+                    C[C_TRIANGLES].fetch_add(b.triangles, Relaxed);
+                    if let Some(old) = bottoms.insert(dest, Arc::new(b)) {
+                        kept = kept.saturating_sub(old.cells.len() as u64);
+                    }
+                }
+                C[C_BOTTOM_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                C[C_CELLS_KEPT].store(kept, Relaxed);
+                C[C_KNOWN].store(bottoms.len() as u64, Relaxed);
+            }
+            Msg::Freed(at) => {
+                if let Some(old) = bottoms.remove(&at) {
+                    kept = kept.saturating_sub(old.cells.len() as u64);
+                }
+            }
+            Msg::Released(from, to) => {
+                bottoms.retain(|&at, b| {
+                    let keep = at < from || at >= to;
+                    if !keep {
+                        kept = kept.saturating_sub(b.cells.len() as u64);
+                    }
+                    keep
+                });
+            }
+            Msg::Top(instances) => {
+                let Some(camera) = *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) else {
+                    C[C_NO_CAMERA].fetch_add(1, Relaxed);
+                    continue;
+                };
+                let began = Instant::now();
+                let eye = [camera[3][0], camera[3][1], camera[3][2]];
+                let origin = [
+                    (eye[0] / CELL).floor() as i32 - (NX / 2) as i32,
+                    (eye[1] / CELL).floor() as i32 - (NY / 2) as i32,
+                    (eye[2] / CELL).floor() as i32 - (NZ / 2) as i32,
+                ];
+                grid.iter_mut().for_each(|w| *w = 0);
+                let placed = fill(&mut grid, origin, &instances, &bottoms);
+                let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
+                C[C_FILLS].fetch_add(1, Relaxed);
+                C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                C[C_OCCUPIED].store(occupied, Relaxed);
+                C[C_PLACED].store(placed, Relaxed);
+                if let Some(dir) = &dump
+                    && dumped < DUMP_MOST
+                    && last_dump.is_none_or(|t| t.elapsed().as_secs() >= DUMP_EVERY_S)
+                {
+                    last_dump = Some(Instant::now());
+                    dumped += 1;
+                    write_dump(dir, dumped, origin, &camera, placed, &instances, &grid);
+                }
+            }
+        }
+    }
+}
+
+/// Places every instance's cells in `grid` (origin: its first cell); the instances placed.
+fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
+    let lo = origin.map(|o| o as f32 * CELL);
+    let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
+    let mut placed = 0;
+    let mut missing = 0;
+    for d in instances {
+        // InstanceID (24) | InstanceMask (8) at +48.
+        if d[12] >> 24 == 0 {
+            continue;
+        }
+        let blas = u64::from(d[14]) | u64::from(d[15]) << 32;
+        if blas == 0 {
+            continue;
+        }
+        let Some(b) = bottoms.get(&blas) else {
+            missing += 1;
+            continue;
+        };
+        let m: [f32; 12] = std::array::from_fn(|i| f32::from_bits(d[i]));
+        let at = |p: [f32; 3]| -> [f32; 3] {
+            [
+                m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+                m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+                m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+            ]
+        };
+        let scale = (0..3)
+            .map(|r| (m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]).sqrt())
+            .fold(0f32, f32::max);
+        let c = at(b.centre);
+        let r = b.radius * scale + CELL;
+        if !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]) {
+            continue;
+        }
+        placed += 1;
+        for &cell in &b.cells {
+            let local = [
+                ((b.min[0] + (cell & 0x7FF) as i32) as f32 + 0.5) * CELL,
+                ((b.min[1] + ((cell >> 11) & 0x7FF) as i32) as f32 + 0.5) * CELL,
+                ((b.min[2] + (cell >> 22) as i32) as f32 + 0.5) * CELL,
+            ];
+            let w = at(local);
+            let x = (w[0] / CELL).floor() as i64 - i64::from(origin[0]);
+            let y = (w[1] / CELL).floor() as i64 - i64::from(origin[1]);
+            let z = (w[2] / CELL).floor() as i64 - i64::from(origin[2]);
+            if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
+                let i = (z as usize * NY + y as usize) * NX + x as usize;
+                grid[i / 64] |= 1 << (i % 64);
+            }
+        }
+    }
+    C[C_MISSING].store(missing, Relaxed);
+    placed
+}
+
+/// A bottom level's triangles as cells of its own space; `None` if nothing could be read.
+fn voxelise(geos: &[Geo]) -> Option<Bottom> {
+    let mut points: Vec<[i32; 3]> = Vec::new();
+    let mut triangles = 0u64;
+    for g in geos {
+        let Some(vertices) = positions(g) else { continue };
+        let Some(tris) = corners(g, vertices.len()) else { continue };
+        triangles += tris.len() as u64;
+        for t in tris {
+            let [a, b, c] = t.map(|i| vertices[i as usize]);
+            sample(a, b, c, &mut points);
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let mut min = [i32::MAX; 3];
+    let mut max = [i32::MIN; 3];
+    for p in &points {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    let mut cells: Vec<u32> = Vec::with_capacity(points.len());
+    for p in &points {
+        let d = [i64::from(p[0] - min[0]), i64::from(p[1] - min[1]), i64::from(p[2] - min[2])];
+        if (0..3).any(|k| d[k] >= SPAN[k]) {
+            C[C_OVER_SPAN].fetch_add(1, Relaxed);
+            continue;
+        }
+        cells.push(d[0] as u32 | (d[1] as u32) << 11 | (d[2] as u32) << 22);
+    }
+    cells.sort_unstable();
+    cells.dedup();
+    cells.shrink_to_fit();
+    let lo = min.map(|v| v as f32 * CELL);
+    let hi = max.map(|v| (v + 1) as f32 * CELL);
+    let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let radius = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt() / 2.0;
+    Some(Bottom { min, cells, triangles, centre, radius })
+}
+
+/// The cells a triangle touches: points over it no further apart than 0.7 of a cell (at most
+/// 48 steps a side).
+fn sample(a: [f32; 3], b: [f32; 3], c: [f32; 3], out: &mut Vec<[i32; 3]>) {
+    if !a.iter().chain(&b).chain(&c).all(|v| v.is_finite() && v.abs() < 1e6) {
+        return;
+    }
+    let len = |p: [f32; 3], q: [f32; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+    let e = len(a, b).max(len(b, c)).max(len(c, a));
+    let n = ((e / (CELL * 0.7)).ceil() as u32).clamp(1, 48);
+    let nf = n as f32;
+    for i in 0..=n {
+        for j in 0..=(n - i) {
+            let (u, v) = (i as f32 / nf, j as f32 / nf);
+            let p: [f32; 3] = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * u + (c[k] - a[k]) * v);
+            out.push(p.map(|x| (x / CELL).floor() as i32));
+        }
+    }
+}
+
+fn read_bytes(at: u64, len: u64, reader: crate::pieces::Reader) -> Option<Vec<u8>> {
+    if at == 0 || len == 0 || len > 64 << 20 {
+        return None;
+    }
+    let at = crate::pieces::readable(at, len, reader);
+    let mut bytes = vec![0u8; len as usize];
+    if crate::host::read_title(at as *const u8, &mut bytes) { Some(bytes) } else { None }
+}
+
+fn dword(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn half(h: u16) -> f32 {
+    let s = u32::from(h >> 15) << 31;
+    let e = u32::from((h >> 10) & 0x1F);
+    let m = u32::from(h & 0x3FF);
+    let bits = match e {
+        0 if m == 0 => s,
+        0 => {
+            // subnormal
+            let mut e = 127 - 15 + 1;
+            let mut m = m;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            s | (e << 23) | ((m & 0x3FF) << 13)
+        }
+        31 => s | 0x7F80_0000 | (m << 13),
+        _ => s | ((e + 127 - 15) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// A geometry's vertex positions in its bottom level's space (its transform applied).
+fn positions(g: &Geo) -> Option<Vec<[f32; 3]>> {
+    if g.vertices == 0 || g.vertices > 1 << 20 {
+        return None;
+    }
+    let n = u64::from(g.vertices);
+    let mut out = Vec::with_capacity(n as usize);
+    match g.vformat {
+        6 | 10 | 13 => {
+            let size = if g.vformat == 6 { 12 } else { 8 };
+            let Some(b) = read_bytes(g.vb, (n - 1) * g.stride + size, crate::pieces::Reader::Header) else {
+                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                return None;
+            };
+            for v in 0..n as usize {
+                let at = v * g.stride as usize;
+                let p = match g.vformat {
+                    6 => [0, 4, 8].map(|o| f32::from_bits(dword(&b, at + o))),
+                    10 => [0, 2, 4].map(|o| half(u16::from_le_bytes([b[at + o], b[at + o + 1]]))),
+                    _ => [0, 2, 4].map(|o| (f32::from(i16::from_le_bytes([b[at + o], b[at + o + 1]])) / 32767.0).max(-1.0)),
+                };
+                out.push(p);
+            }
+        }
+        16 => {
+            const HEADER: u64 = 32;
+            let Some(b) = read_bytes(g.vb.checked_sub(HEADER)?, HEADER + (n - 1) * g.stride + 8, crate::pieces::Reader::Header) else {
+                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                return None;
+            };
+            let head: [u32; 8] = std::array::from_fn(|i| dword(&b, 4 * i));
+            for v in 0..n as usize {
+                let at = HEADER as usize + v * g.stride as usize;
+                let (d0, d1) = (dword(&b, at), dword(&b, at + 4));
+                let q = [d0 >> 8, ((d1 & 0xFFFF) << 8) | (d0 & 0xFF), d1 >> 16];
+                let p: [f32; 3] = std::array::from_fn(|i| q[i] as f32 * f32::from_bits(head[4 + i]) + f32::from_bits(head[i]));
+                out.push(match head[3] {
+                    0 => [p[2], p[1], p[0]],
+                    1 => [p[1], p[2], p[0]],
+                    _ => p,
+                });
+            }
+        }
+        _ => {
+            C[C_SKIPPED_FORMAT].fetch_add(1, Relaxed);
+            return None;
+        }
+    }
+    if let Some(m) = g.transform {
+        for p in &mut out {
+            let q = *p;
+            *p = [
+                m[0] * q[0] + m[1] * q[1] + m[2] * q[2] + m[3],
+                m[4] * q[0] + m[5] * q[1] + m[6] * q[2] + m[7],
+                m[8] * q[0] + m[9] * q[1] + m[10] * q[2] + m[11],
+            ];
+        }
+    }
+    Some(out)
+}
+
+/// A geometry's triangles as vertex indices (each below `vertices`).
+fn corners(g: &Geo, vertices: usize) -> Option<Vec<[u32; 3]>> {
+    let ok = |t: [u32; 3]| t.iter().all(|&i| (i as usize) < vertices);
+    let mut out = Vec::new();
+    match g.iformat {
+        0 => {
+            for t in 0..vertices / 3 {
+                let t = t as u32 * 3;
+                out.push([t, t + 1, t + 2]);
+            }
+        }
+        57 | 42 => {
+            let size = if g.iformat == 57 { 2 } else { 4 };
+            let n = u64::from(g.indices / 3 * 3);
+            let Some(b) = read_bytes(g.ib, n * size, crate::pieces::Reader::PackedIndices) else {
+                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                return None;
+            };
+            let at = |i: usize| -> u32 {
+                if size == 2 { u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])) } else { dword(&b, 4 * i) }
+            };
+            for t in 0..(n / 3) as usize {
+                let tri = [at(3 * t), at(3 * t + 1), at(3 * t + 2)];
+                if ok(tri) {
+                    out.push(tri);
+                }
+            }
+        }
+        53 => {
+            // The console's packed indices (`crate::rt`'s DECODE, on the CPU).
+            let len = crate::bvh::packed_indices(g.ib);
+            let Some(b) = read_bytes(g.ib, len, crate::pieces::Reader::PackedIndices) else {
+                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                return None;
+            };
+            let bytes = b.len();
+            if bytes < 12 {
+                return None;
+            }
+            let blocks = (dword(&b, 0) & 0x1FFFF) as usize;
+            let words = dword(&b, 4) as usize;
+            let first = 12 + 16 * blocks;
+            if first > bytes || words > (bytes - first) / 4 {
+                return None;
+            }
+            let at = first + 4 * words;
+            let u16at = |o: usize| -> Option<u32> {
+                (o + 1 < bytes).then(|| u32::from(u16::from_le_bytes([b[o], b[o + 1]])))
+            };
+            let triangles = (g.indices / 3) as usize;
+            for t in 0..triangles.min(words) {
+                let tri = dword(&b, first + 4 * t);
+                let id = (tri >> 21) as usize;
+                if id >= blocks {
+                    continue;
+                }
+                let (rx, ry) = (dword(&b, 12 + 16 * id), dword(&b, 12 + 16 * id + 4));
+                let base = (((rx >> 14) & 1) << 16 | (ry & 0xFFFF)) as usize;
+                let mut c = [tri & 0x7F, (tri >> 7) & 0x7F, (tri >> 14) & 0x7F];
+                if g.swap {
+                    c.swap(0, 2);
+                }
+                let v = c.map(|k| u16at(at + 2 * (base + k as usize)));
+                if let [Some(a), Some(bb), Some(cc)] = v
+                    && ok([a, bb, cc])
+                {
+                    out.push([a, bb, cc]);
+                }
+            }
+        }
+        _ => {
+            C[C_SKIPPED_FORMAT].fetch_add(1, Relaxed);
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn write_dump(dir: &std::path::Path, n: u64, origin: [i32; 3], camera: &[[f32; 4]; 4], placed: u64, instances: &[[u32; 16]], grid: &[u64]) {
+    let mut bytes = Vec::with_capacity(grid.len() * 8 + 256);
+    bytes.extend_from_slice(b"AURAVOX1");
+    for v in [NX as u32, NY as u32, NZ as u32] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.extend_from_slice(&CELL.to_le_bytes());
+    for v in origin {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for row in camera {
+        for v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&(placed as u32).to_le_bytes());
+    bytes.extend_from_slice(&(instances.len() as u32).to_le_bytes());
+    for w in grid {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    // The instances' positions (the transform's last column), to check the grid's space.
+    for d in instances {
+        for i in [3, 7, 11] {
+            bytes.extend_from_slice(&d[i].to_le_bytes());
+        }
+    }
+    let path = dir.join(format!("grid-{n:02}.bin"));
+    if let Err(e) = std::fs::write(&path, &bytes) {
+        tracing::warn!(error = %e, "ray tracing proxies: the grid could not be written");
+    }
+}
+
+/// The grid's counts since the last line, with the frame line.
+pub(crate) fn report() {
+    if TX.get().is_none() {
+        return;
+    }
+    let take = |i: usize| C[i].swap(0, Relaxed);
+    let now = |i: usize| C[i].load(Relaxed);
+    let fills = take(C_FILLS);
+    let bottoms = take(C_BOTTOMS);
+    let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    tracing::info!(
+        bottoms_made = bottoms,
+        their_triangles = take(C_TRIANGLES),
+        ms_a_bottom = format_args!("{:.2}", take(C_BOTTOM_US) as f64 / 1e3 / bottoms.max(1) as f64),
+        bottoms_known = now(C_KNOWN),
+        cells_kept_mb = format_args!("{:.1}", now(C_CELLS_KEPT) as f64 * 4.0 / 1048576.0),
+        grids = fills,
+        ms_a_grid = format_args!("{:.2}", take(C_FILL_US) as f64 / 1e3 / fills.max(1) as f64),
+        cells_filled = now(C_OCCUPIED),
+        of_cells = NX * NY * NZ,
+        instances_placed = now(C_PLACED),
+        instances_without_cells = now(C_MISSING),
+        formats_skipped = take(C_SKIPPED_FORMAT),
+        unreadable = take(C_UNREADABLE),
+        over_span = take(C_OVER_SPAN),
+        dropped = take(C_DROPPED),
+        full = take(C_FULL),
+        no_camera = take(C_NO_CAMERA),
+        eye = ?camera.map(|m| [m[3][0], m[3][1], m[3][2]]),
+        "ray tracing proxies (phase 2a): the voxel grid"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_floats_read_as_the_card_reads_them() {
+        assert_eq!(half(0x3C00), 1.0);
+        assert_eq!(half(0xC000), -2.0);
+        assert_eq!(half(0x0000), 0.0);
+        assert_eq!(half(0x7BFF), 65504.0);
+        assert!((half(0x0001) - 5.960_464_5e-8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_triangle_touches_every_cell_under_it() {
+        // A 4 m x 4 m right triangle on z = 0.1: every cell of its half of the square is touched.
+        let mut out = Vec::new();
+        sample([0.0, 0.0, 0.1], [4.0, 0.0, 0.1], [0.0, 4.0, 0.1], &mut out);
+        out.sort_unstable();
+        out.dedup();
+        for x in 0..8 {
+            for y in 0..8 - x {
+                if x + y < 7 {
+                    assert!(out.contains(&[x, y, 0]), "cell {x},{y} missed");
+                }
+            }
+        }
+        assert!(out.iter().all(|c| c[2] == 0 && c[0] + c[1] <= 8));
+    }
+
+    #[test]
+    fn far_or_broken_triangles_are_left_out() {
+        let mut out = Vec::new();
+        sample([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &mut out);
+        sample([2e6, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &mut out);
+        assert!(out.is_empty());
+    }
+}

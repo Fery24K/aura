@@ -640,6 +640,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // AURA: the voxel grid of the ray tracing proxies is placed about the camera
+    // (`crate::rtproxy`), read here on the thread that can read it.
+    if crate::rt::proxy_wanted()
+        && let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read())
+    {
+        crate::rtproxy::note_camera(camera.matrix);
+    }
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
