@@ -1878,8 +1878,13 @@ impl Sprint {
             SprintMode::HoldLs => LEFT_STICK,
             SprintMode::HoldA => A,
             SprintMode::TapA => {
-                let period = (SPRINT_TAP_ON + SPRINT_TAP_OFF).as_micros();
-                if t.as_micros() % period < SPRINT_TAP_ON.as_micros() { A } else { 0 }
+                // Each press and each gap lasts at least 1.6 of the title's frames: it reads
+                // the pad once a frame, and at 15 fps (60-100 ms frames) 70 ms presses were
+                // missed or ran together into a held A, which only jogs (AURA).
+                let frame = u128::from(super::stats::present_interval_us()) * 8 / 5;
+                let on = SPRINT_TAP_ON.as_micros().max(frame).min(250_000);
+                let off = SPRINT_TAP_OFF.as_micros().max(frame).min(250_000);
+                if t.as_micros() % (on + off) < on { A } else { 0 }
             }
         }
     }

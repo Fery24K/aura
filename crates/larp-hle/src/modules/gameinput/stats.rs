@@ -366,7 +366,28 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
 }
 
 /// After each present (`larp_gpu::queue::on_present`).
+/// The time between presents, smoothed, in microseconds (0 until two presents): how long a
+/// title frame lasts, for pad presses the title must see whole (`mnk`'s sprint taps, AURA).
+static PRESENT_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn present_interval_us() -> u32 {
+    PRESENT_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_present_interval() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(was) = last.replace(now) {
+        let dt = now.duration_since(was).as_micros().min(1_000_000) as u32;
+        let old = PRESENT_US.load(std::sync::atomic::Ordering::Relaxed);
+        let new = if old == 0 { dt } else { (old * 7 + dt) / 8 };
+        PRESENT_US.store(new, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) fn presented() {
+    note_present_interval();
     let at = now();
     let frame = frame();
     let mut s = stats();
