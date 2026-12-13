@@ -34,6 +34,23 @@ $settings = @{
     FRAME_INTERVAL_MS = '16.667'; DYN_LOD = '15,19,0.5,0.75'; AMBIENT_ALPHA = '1'
     DATA_DIR = (Join-Path $here 'data'); CACHE_DIR = (Join-Path $here 'cache')
 }
+# Resolucao / resolution: options.ini beside aura.cmd (criado na primeira vez / made on the
+# first start). Formato LARGURAxALTURA, ex. 1920x1080. Vale ao abrir o jogo.
+$optFile = Join-Path $here 'options.ini'
+if (-not (Test-Path -LiteralPath $optFile)) {
+    @(
+        '; AURA RX 580: resolucao de saida do jogo (LARGURAxALTURA). Vale ao abrir o jogo.'
+        '; AURA RX 580: the game''s output resolution (WIDTHxHEIGHT). Taken at the next start.'
+        '; 1280x720, 1600x900, 1920x1080, 2560x1440...'
+        'resolution = 1280x720'
+    ) | Set-Content -LiteralPath $optFile -Encoding ascii
+}
+foreach ($line in Get-Content -LiteralPath $optFile) {
+    if ($line -match '^\s*(resolution|resolucao)\s*=\s*(\d{3,5})\s*[xX]\s*(\d{3,5})\s*$') {
+        $settings['OUTPUT'] = "$($Matches[2])x$($Matches[3])"
+    }
+}
+Write-Host "resolucao / resolution: $($settings['OUTPUT']) (options.ini)"
 foreach ($k in $settings.Keys) { Set-Item "Env:VICTORY_$k" $settings[$k] }
 # Som ligado (na v1.0.0 vinha desligado). Sem som: aura.cmd -NoSound
 if ($NoSound) { $env:VICTORY_AUDIO = 'off' }
