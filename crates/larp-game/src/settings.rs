@@ -281,7 +281,10 @@ impl Setting {
     /// variable: the output size, which the launcher passes through
     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
+        // AURA: the output size is in F10 and `settings.ini` again (the next start takes it),
+        // `LARP_RESOLUTION` still overrides it: AURA's launch scripts set no variable for it,
+        // and with the row hidden the size could not be changed at all.
+        false
     }
 }
 

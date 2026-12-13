@@ -444,7 +444,10 @@ pub fn load(path: PathBuf) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+            None => match o.written() {
+                Some(v) => format!("{} from settings.ini", o.number(v)),
+                None => "the title's own, its saved setting".to_owned(),
+            },
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -465,7 +468,7 @@ pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
