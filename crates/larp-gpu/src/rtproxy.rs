@@ -4,9 +4,11 @@
 //!
 //! Each bottom level the title builds or rehydrates is read once (its vertices and indices from
 //! title memory, the console's packed indices and quantised positions decoded as the host build
-//! decodes them) and kept as the set of [`CELL`]-sized cells its triangles touch, in its own
-//! space. Each top level (at most every [`TOP_EVERY_MS`]) places its instances' cells in a grid
-//! of [`NX`] x [`NY`] x [`NZ`] cells about the camera. Everything is done by one thread of ours,
+//! decodes them) and kept as its triangles, quantised to 16 bits in its bounds. A compacting copy
+//! ([`copied`]) names the same triangles at its destination: the instances name the compacted
+//! structures. Each top level (at most every [`TOP_EVERY_MS`]) places the triangles of its
+//! instances that meet a grid of [`NX`] x [`NY`] x [`NZ`] cells about the origin of the
+//! instances' space, which is the camera's (the title places its instances relative to it). Everything is done by one thread of ours,
 //! below normal priority, from copies taken at the title's calls: the title's threads only copy
 //! the descriptions (a few hundred bytes a structure, the instance array at most five times a
 //! second). Nothing is recorded on the GPU yet and nothing the title sees changes: the grid is
@@ -29,10 +31,10 @@ const NZ: usize = 64;
 pub(crate) const TOP_EVERY_MS: u64 = 200;
 const DUMP_EVERY_S: u64 = 20;
 const DUMP_MOST: u64 = 30;
-/// The cells kept over all bottom levels, at most (4 bytes each).
-const MOST_CELLS: u64 = 16 << 20;
-/// A bottom level's cells span at most 2048 x 2048 x 1024 cells of its own space.
-const SPAN: [i64; 3] = [2048, 2048, 1024];
+/// The triangles kept over all bottom levels, at most (18 bytes each).
+const MOST_TRIANGLES: u64 = 3 << 20;
+/// A bottom level's triangles, at most.
+const MOST_IN_ONE: usize = 1 << 20;
 
 /// One geometry of a bottom level as the title describes it (title addresses).
 pub(crate) struct Geo {
@@ -50,16 +52,18 @@ pub(crate) struct Geo {
 
 enum Msg {
     Bottom(u64, Vec<Geo>),
+    Copy(u64, u64),
     Top(Vec<[u32; 16]>),
     Freed(u64),
     Released(u64, u64),
 }
 
-/// A bottom level's cells in its own space: `min` the lowest cell, each of `cells` x | y << 11 |
-/// z << 22 from it; its bounds' centre and radius in its own space.
+/// A bottom level's triangles in its own space, each corner quantised to 16 bits a component in
+/// its bounds (`lo` + q * `step`); the bounds' centre and radius; the triangles the title gave.
 struct Bottom {
-    min: [i32; 3],
-    cells: Vec<u32>,
+    lo: [f32; 3],
+    step: [f32; 3],
+    tris: Vec<[u16; 9]>,
     triangles: u64,
     centre: [f32; 3],
     radius: f32,
@@ -72,9 +76,9 @@ static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
-const C_CELLS_KEPT: usize = 2;
+const C_TRIS_KEPT: usize = 2;
 const C_SKIPPED_FORMAT: usize = 3;
-const C_UNREADABLE: usize = 4;
+const C_UNREADABLE_VERTICES: usize = 4;
 const C_DROPPED: usize = 5;
 const C_FILLS: usize = 6;
 const C_FILL_US: usize = 7;
@@ -83,7 +87,7 @@ const C_PLACED: usize = 9;
 const C_NO_CAMERA: usize = 10;
 const C_BOTTOM_US: usize = 11;
 const C_KNOWN: usize = 12;
-const C_OVER_SPAN: usize = 13;
+const C_UNREADABLE_INDICES: usize = 13;
 const C_MISSING: usize = 14;
 const C_FULL: usize = 15;
 
@@ -120,6 +124,11 @@ pub(crate) fn top(instances: Vec<[u32; 16]>) {
     send(Msg::Top(instances));
 }
 
+/// A copy of the structure at `source` to `dest` (a compaction or a clone).
+pub(crate) fn copied(dest: u64, source: u64) {
+    send(Msg::Copy(dest, source));
+}
+
 pub(crate) fn freed(at: u64) {
     send(Msg::Freed(at));
 }
@@ -143,8 +152,18 @@ fn worker(rx: Receiver<Msg>) {
     }
     let mut bottoms: HashMap<u64, Arc<Bottom>> = HashMap::new();
     let mut kept: u64 = 0;
+    // Triangles are counted once however many names share them.
+    let forget = |b: Arc<Bottom>, kept: &mut u64| {
+        if Arc::strong_count(&b) == 1 {
+            *kept = kept.saturating_sub(b.tris.len() as u64);
+        }
+    };
     let mut grid = vec![0u64; NX * NY * NZ / 64];
-    let dump = std::env::var_os("LARP_RT_PROXY_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    // Each run in a folder of its own, by its start.
+    let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let dump = std::env::var_os("LARP_RT_PROXY_DUMP")
+        .filter(|d| !d.is_empty())
+        .map(|d| std::path::PathBuf::from(d).join(format!("run-{run}")));
     if let Some(d) = &dump {
         let _ = std::fs::create_dir_all(d);
     }
@@ -156,52 +175,53 @@ fn worker(rx: Receiver<Msg>) {
                 let began = Instant::now();
                 let triangles: u64 = geos.iter().map(|g| u64::from(if g.iformat != 0 { g.indices } else { g.vertices }) / 3).sum();
                 // A bottom level rebuilt with as many triangles (a character's or a vehicle's,
-                // each frame) keeps its cells: its shape in its own space barely moves.
+                // each frame) keeps its shape: in its own space it barely moves.
                 if bottoms.get(&dest).is_some_and(|b| b.triangles == triangles) {
                     continue;
                 }
-                if kept >= MOST_CELLS {
+                if kept >= MOST_TRIANGLES {
                     C[C_FULL].fetch_add(1, Relaxed);
                     continue;
                 }
-                if let Some(b) = voxelise(&geos) {
-                    kept += b.cells.len() as u64;
+                if let Some(b) = shape(&geos, triangles) {
+                    kept += b.tris.len() as u64;
                     C[C_BOTTOMS].fetch_add(1, Relaxed);
-                    C[C_TRIANGLES].fetch_add(b.triangles, Relaxed);
+                    C[C_TRIANGLES].fetch_add(b.tris.len() as u64, Relaxed);
                     if let Some(old) = bottoms.insert(dest, Arc::new(b)) {
-                        kept = kept.saturating_sub(old.cells.len() as u64);
+                        forget(old, &mut kept);
                     }
                 }
                 C[C_BOTTOM_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-                C[C_CELLS_KEPT].store(kept, Relaxed);
-                C[C_KNOWN].store(bottoms.len() as u64, Relaxed);
+            }
+            Msg::Copy(dest, source) => {
+                if dest != source
+                    && let Some(b) = bottoms.get(&source).cloned()
+                    && let Some(old) = bottoms.insert(dest, b)
+                {
+                    forget(old, &mut kept);
+                }
             }
             Msg::Freed(at) => {
                 if let Some(old) = bottoms.remove(&at) {
-                    kept = kept.saturating_sub(old.cells.len() as u64);
+                    forget(old, &mut kept);
                 }
             }
             Msg::Released(from, to) => {
-                bottoms.retain(|&at, b| {
-                    let keep = at < from || at >= to;
-                    if !keep {
-                        kept = kept.saturating_sub(b.cells.len() as u64);
+                let gone: Vec<u64> = bottoms.keys().copied().filter(|&at| at >= from && at < to).collect();
+                for at in gone {
+                    if let Some(old) = bottoms.remove(&at) {
+                        forget(old, &mut kept);
                     }
-                    keep
-                });
+                }
             }
             Msg::Top(instances) => {
-                let Some(camera) = *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) else {
+                let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+                if camera.is_none() {
                     C[C_NO_CAMERA].fetch_add(1, Relaxed);
-                    continue;
-                };
+                }
                 let began = Instant::now();
-                let eye = [camera[3][0], camera[3][1], camera[3][2]];
-                let origin = [
-                    (eye[0] / CELL).floor() as i32 - (NX / 2) as i32,
-                    (eye[1] / CELL).floor() as i32 - (NY / 2) as i32,
-                    (eye[2] / CELL).floor() as i32 - (NZ / 2) as i32,
-                ];
+                // The instances' space is the camera's: the grid stands about its origin.
+                let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
                 grid.iter_mut().for_each(|w| *w = 0);
                 let placed = fill(&mut grid, origin, &instances, &bottoms);
                 let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
@@ -215,19 +235,24 @@ fn worker(rx: Receiver<Msg>) {
                 {
                     last_dump = Some(Instant::now());
                     dumped += 1;
+                    let camera = camera.unwrap_or([[0.0; 4]; 4]);
                     write_dump(dir, dumped, origin, &camera, placed, &instances, &grid);
                 }
             }
         }
+        C[C_TRIS_KEPT].store(kept, Relaxed);
+        C[C_KNOWN].store(bottoms.len() as u64, Relaxed);
     }
 }
 
-/// Places every instance's cells in `grid` (origin: its first cell); the instances placed.
+/// Places in `grid` (origin: its first cell) every triangle of the instances that meets it; the
+/// instances placed.
 fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
     let lo = origin.map(|o| o as f32 * CELL);
     let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
     let mut placed = 0;
     let mut missing = 0;
+    let mut cells: Vec<[i32; 3]> = Vec::with_capacity(4096);
     for d in instances {
         // InstanceID (24) | InstanceMask (8) at +48.
         if d[12] >> 24 == 0 {
@@ -258,19 +283,22 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
             continue;
         }
         placed += 1;
-        for &cell in &b.cells {
-            let local = [
-                ((b.min[0] + (cell & 0x7FF) as i32) as f32 + 0.5) * CELL,
-                ((b.min[1] + ((cell >> 11) & 0x7FF) as i32) as f32 + 0.5) * CELL,
-                ((b.min[2] + (cell >> 22) as i32) as f32 + 0.5) * CELL,
-            ];
-            let w = at(local);
-            let x = (w[0] / CELL).floor() as i64 - i64::from(origin[0]);
-            let y = (w[1] / CELL).floor() as i64 - i64::from(origin[1]);
-            let z = (w[2] / CELL).floor() as i64 - i64::from(origin[2]);
-            if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
-                let i = (z as usize * NY + y as usize) * NX + x as usize;
-                grid[i / 64] |= 1 << (i % 64);
+        for t in &b.tris {
+            let corner = |i: usize| -> [f32; 3] { at(std::array::from_fn(|k| b.lo[k] + f32::from(t[3 * i + k]) * b.step[k])) };
+            let (p, q, s) = (corner(0), corner(1), corner(2));
+            if (0..3).any(|k| p[k].max(q[k]).max(s[k]) < lo[k] || p[k].min(q[k]).min(s[k]) > hi[k]) {
+                continue;
+            }
+            cells.clear();
+            sample(p, q, s, &mut cells);
+            for cell in &cells {
+                let x = i64::from(cell[0]) - i64::from(origin[0]);
+                let y = i64::from(cell[1]) - i64::from(origin[1]);
+                let z = i64::from(cell[2]) - i64::from(origin[2]);
+                if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
+                    let i = (z as usize * NY + y as usize) * NX + x as usize;
+                    grid[i / 64] |= 1 << (i % 64);
+                }
             }
         }
     }
@@ -278,47 +306,39 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
     placed
 }
 
-/// A bottom level's triangles as cells of its own space; `None` if nothing could be read.
-fn voxelise(geos: &[Geo]) -> Option<Bottom> {
-    let mut points: Vec<[i32; 3]> = Vec::new();
-    let mut triangles = 0u64;
+/// A bottom level's triangles, quantised in its bounds; `None` if none could be read.
+fn shape(geos: &[Geo], triangles: u64) -> Option<Bottom> {
+    let mut all: Vec<[[f32; 3]; 3]> = Vec::with_capacity((triangles as usize).min(MOST_IN_ONE));
     for g in geos {
         let Some(vertices) = positions(g) else { continue };
         let Some(tris) = corners(g, vertices.len()) else { continue };
-        triangles += tris.len() as u64;
         for t in tris {
-            let [a, b, c] = t.map(|i| vertices[i as usize]);
-            sample(a, b, c, &mut points);
+            if all.len() >= MOST_IN_ONE {
+                break;
+            }
+            let c = t.map(|i| vertices[i as usize]);
+            if c.iter().flatten().all(|v| v.is_finite() && v.abs() < 1e6) {
+                all.push(c);
+            }
         }
     }
-    if points.is_empty() {
+    if all.is_empty() {
         return None;
     }
-    let mut min = [i32::MAX; 3];
-    let mut max = [i32::MIN; 3];
-    for p in &points {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for c in all.iter().flatten() {
         for k in 0..3 {
-            min[k] = min[k].min(p[k]);
-            max[k] = max[k].max(p[k]);
+            lo[k] = lo[k].min(c[k]);
+            hi[k] = hi[k].max(c[k]);
         }
     }
-    let mut cells: Vec<u32> = Vec::with_capacity(points.len());
-    for p in &points {
-        let d = [i64::from(p[0] - min[0]), i64::from(p[1] - min[1]), i64::from(p[2] - min[2])];
-        if (0..3).any(|k| d[k] >= SPAN[k]) {
-            C[C_OVER_SPAN].fetch_add(1, Relaxed);
-            continue;
-        }
-        cells.push(d[0] as u32 | (d[1] as u32) << 11 | (d[2] as u32) << 22);
-    }
-    cells.sort_unstable();
-    cells.dedup();
-    cells.shrink_to_fit();
-    let lo = min.map(|v| v as f32 * CELL);
-    let hi = max.map(|v| (v + 1) as f32 * CELL);
+    let step: [f32; 3] = std::array::from_fn(|k| ((hi[k] - lo[k]) / 65535.0).max(1e-6));
+    let q = |v: f32, k: usize| -> u16 { ((v - lo[k]) / step[k]).round().clamp(0.0, 65535.0) as u16 };
+    let tris: Vec<[u16; 9]> = all.iter().map(|c| std::array::from_fn(|i| q(c[i / 3][i % 3], i % 3))).collect();
     let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let radius = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt() / 2.0;
-    Some(Bottom { min, cells, triangles, centre, radius })
+    Some(Bottom { lo, step, tris, triangles, centre, radius })
 }
 
 /// The cells a triangle touches: points over it no further apart than 0.7 of a cell (at most
@@ -386,7 +406,7 @@ fn positions(g: &Geo) -> Option<Vec<[f32; 3]>> {
         6 | 10 | 13 => {
             let size = if g.vformat == 6 { 12 } else { 8 };
             let Some(b) = read_bytes(g.vb, (n - 1) * g.stride + size, crate::pieces::Reader::Header) else {
-                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                C[C_UNREADABLE_VERTICES].fetch_add(1, Relaxed);
                 return None;
             };
             for v in 0..n as usize {
@@ -402,7 +422,7 @@ fn positions(g: &Geo) -> Option<Vec<[f32; 3]>> {
         16 => {
             const HEADER: u64 = 32;
             let Some(b) = read_bytes(g.vb.checked_sub(HEADER)?, HEADER + (n - 1) * g.stride + 8, crate::pieces::Reader::Header) else {
-                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                C[C_UNREADABLE_VERTICES].fetch_add(1, Relaxed);
                 return None;
             };
             let head: [u32; 8] = std::array::from_fn(|i| dword(&b, 4 * i));
@@ -451,7 +471,7 @@ fn corners(g: &Geo, vertices: usize) -> Option<Vec<[u32; 3]>> {
             let size = if g.iformat == 57 { 2 } else { 4 };
             let n = u64::from(g.indices / 3 * 3);
             let Some(b) = read_bytes(g.ib, n * size, crate::pieces::Reader::PackedIndices) else {
-                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                C[C_UNREADABLE_INDICES].fetch_add(1, Relaxed);
                 return None;
             };
             let at = |i: usize| -> u32 {
@@ -468,7 +488,7 @@ fn corners(g: &Geo, vertices: usize) -> Option<Vec<[u32; 3]>> {
             // The console's packed indices (`crate::rt`'s DECODE, on the CPU).
             let len = crate::bvh::packed_indices(g.ib);
             let Some(b) = read_bytes(g.ib, len, crate::pieces::Reader::PackedIndices) else {
-                C[C_UNREADABLE].fetch_add(1, Relaxed);
+                C[C_UNREADABLE_INDICES].fetch_add(1, Relaxed);
                 return None;
             };
             let bytes = b.len();
@@ -560,8 +580,9 @@ pub(crate) fn report() {
         bottoms_made = bottoms,
         their_triangles = take(C_TRIANGLES),
         ms_a_bottom = format_args!("{:.2}", take(C_BOTTOM_US) as f64 / 1e3 / bottoms.max(1) as f64),
-        bottoms_known = now(C_KNOWN),
-        cells_kept_mb = format_args!("{:.1}", now(C_CELLS_KEPT) as f64 * 4.0 / 1048576.0),
+        names_known = now(C_KNOWN),
+        triangles_kept = now(C_TRIS_KEPT),
+        kept_mb = format_args!("{:.1}", now(C_TRIS_KEPT) as f64 * 18.0 / 1048576.0),
         grids = fills,
         ms_a_grid = format_args!("{:.2}", take(C_FILL_US) as f64 / 1e3 / fills.max(1) as f64),
         cells_filled = now(C_OCCUPIED),
@@ -569,13 +590,13 @@ pub(crate) fn report() {
         instances_placed = now(C_PLACED),
         instances_without_cells = now(C_MISSING),
         formats_skipped = take(C_SKIPPED_FORMAT),
-        unreadable = take(C_UNREADABLE),
-        over_span = take(C_OVER_SPAN),
+        unreadable_vertices = take(C_UNREADABLE_VERTICES),
+        unreadable_indices = take(C_UNREADABLE_INDICES),
         dropped = take(C_DROPPED),
         full = take(C_FULL),
         no_camera = take(C_NO_CAMERA),
         eye = ?camera.map(|m| [m[3][0], m[3][1], m[3][2]]),
-        "ray tracing proxies (phase 2a): the voxel grid"
+        "ray tracing proxies (phase 2a): the voxel grid about the instances' origin (the camera)"
     );
 }
 
@@ -607,6 +628,38 @@ mod tests {
             }
         }
         assert!(out.iter().all(|c| c[2] == 0 && c[0] + c[1] <= 8));
+    }
+
+    #[test]
+    fn an_instance_of_a_compacted_floor_fills_its_cells() {
+        // A 10 m x 10 m floor 1 m under the origin, kept as one bottom level and named again at
+        // its compacted copy, which the instance names.
+        let c = [[-5.0f32, -5.0, -1.2], [5.0, -5.0, -1.2], [-5.0, 5.0, -1.2]];
+        let lo = [-5.0f32, -5.0, -1.2];
+        let step: [f32; 3] = std::array::from_fn(|k| ((5.0f32.max(c[2][k]) - lo[k]) / 65535.0).max(1e-6));
+        let q = |v: f32, k: usize| ((v - lo[k]) / step[k]).round().clamp(0.0, 65535.0) as u16;
+        let tris = vec![std::array::from_fn(|i| q(c[i / 3][i % 3], i % 3))];
+        let b = Arc::new(Bottom { lo, step, tris, triangles: 1, centre: [0.0, 0.0, -1.2], radius: 7.1 });
+        let mut bottoms = HashMap::new();
+        bottoms.insert(0x2000u64, b);
+        let mut d = [0u32; 16];
+        for (i, v) in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().enumerate() {
+            d[i] = v.to_bits();
+        }
+        d[12] = 0xFF << 24;
+        d[14] = 0x2000;
+        let mut grid = vec![0u64; NX * NY * NZ / 64];
+        let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
+        assert_eq!(fill(&mut grid, origin, &[d], &bottoms), 1);
+        let on = |x: i32, y: i32, z: i32| {
+            let (x, y, z) = ((x - origin[0]) as usize, (y - origin[1]) as usize, (z - origin[2]) as usize);
+            let i = (z * NY + y) * NX + x;
+            grid[i / 64] >> (i % 64) & 1 == 1
+        };
+        // z = -1.2 m is cell -3; (-4, -4) is under the triangle, (8, 8) is not.
+        assert!(on(-4, -4, -3));
+        assert!(!on(8, 8, -3));
+        assert!(!on(-4, -4, 0));
     }
 
     #[test]

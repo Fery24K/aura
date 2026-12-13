@@ -2479,7 +2479,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         ready();
         return;
     }
-    let Some(ready) = ready() else { return };
+    let Some(ready) = ready() else {
+        if proxy_on() {
+            crate::rtproxy::copied(dest, source);
+        }
+        return;
+    };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
