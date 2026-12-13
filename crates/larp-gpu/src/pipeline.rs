@@ -168,9 +168,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            crate::cardzones::note_name(&hash, bytes); // AURA: names in the `LARP_CARD_TIMES` report
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
                 ambient: if stage == "compute" { crate::ambient_rdna1::role(bytes) } else { None },

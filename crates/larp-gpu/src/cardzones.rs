@@ -999,6 +999,30 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 /// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
 /// else its stage and hash. With the sums on, the stage and hash follow a
 /// name: the sums are read to find a program by.
+/// AURA: the title's own name of each program seen (`CS_<name>_<hash>_Wrapped`, as its container
+/// holds it), by hash, kept only with the sums on ([`times`]): the report then names every program
+/// without a `LARP_SHADER_NAMES` file.
+static SEEN_NAMES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Notes the title's name of the program `hash` from its `container` ([`SEEN_NAMES`]).
+pub(crate) fn note_name(hash: &str, container: &[u8]) {
+    if !times() {
+        return;
+    }
+    const END: &[u8] = b"_Wrapped";
+    let Some(end) = container.windows(END.len()).position(|w| w == END).map(|at| at + END.len()) else {
+        return;
+    };
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    if let Ok(name) = std::str::from_utf8(&container[start..end]) {
+        SEEN_NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), name.to_owned());
+    }
+}
+
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
@@ -1012,6 +1036,12 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
+    let seen = (times() && !names.contains_key(hash))
+        .then(|| SEEN_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned())
+        .flatten();
+    if let Some(name) = seen {
+        return Cow::Owned(format!("{name} [{stage} {hash}]"));
+    }
     match names.get(hash) {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
