@@ -244,6 +244,39 @@ static PADS_BEFORE: std::sync::Mutex<[PadState; 2]> = std::sync::Mutex::new([Pad
     right_x: 0.0,
     right_y: 0.0,
 }; 2]);
+/// The keyboard's keys held at the last poll, as the host gave them (before the F10 menu's share).
+static RAW_KEYS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// The first [`TRACE_MOST`] changes of the keys held, in the log: the keys the host gave, those
+/// the title is given, and the pad buttons and stick the keys make (`mnk`). Says whether a key
+/// is lost before the title or in it (AURA).
+const TRACE_MOST: u32 = 400;
+fn trace_keys(given: &[KeyState], typed: &PadState, holding: bool) {
+    static LAST: std::sync::Mutex<(Vec<u8>, Vec<u8>, u32)> = std::sync::Mutex::new((Vec::new(), Vec::new(), 0));
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.load(Ordering::Relaxed) >= TRACE_MOST {
+        return;
+    }
+    let raw = lock(&RAW_KEYS).clone();
+    let to_title: Vec<u8> = given.iter().map(|k| k.virtual_key).collect();
+    let mut last = lock(&LAST);
+    if (raw.as_slice(), to_title.as_slice(), typed.buttons) == (last.0.as_slice(), last.1.as_slice(), last.2) {
+        return;
+    }
+    let hex = |v: &[u8]| v.iter().map(|k| format!("{k:02X}")).collect::<Vec<_>>().join(" ");
+    SAID.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        keys = %hex(&raw),
+        to_title = %hex(&to_title),
+        pad_buttons = %format_args!("{:#06x}", typed.buttons),
+        stick = %format_args!("{:.1},{:.1}", typed.left_x, typed.left_y),
+        holding,
+        ui = ?crate::mouselook::ui_mode(),
+        "input trace"
+    );
+    *last = (raw, to_title, typed.buttons);
+}
+
 /// A host pad did something at the last poll.
 static PAD_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -918,6 +951,7 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
+        *lock(&RAW_KEYS) = keys.iter().map(|k| k.virtual_key).collect();
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -983,6 +1017,7 @@ impl State {
         if !PAD_MOVED.load(Ordering::Relaxed) && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
+        trace_keys(&keys, &typed, holding);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
