@@ -241,6 +241,13 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the title's rays can find anything (`crate::ambient`, `crate::mirror`, from Darner):
+/// only with host structures. Under `LARP_SOFT_RT` the walks run on no structure and every
+/// ray misses, as Darner's rays do with its builder off.
+pub(crate) fn rays_found() -> bool {
+    made().is_some()
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

@@ -8,8 +8,8 @@
 //! ([`copied`]) names the same triangles at its destination: the instances name the compacted
 //! structures. Each top level (at most every [`TOP_EVERY_MS`]) places the triangles of its
 //! instances that meet a grid of [`NX`] x [`NY`] x [`NZ`] cells about the origin of the
-//! instances' space, which is the camera's (the title places its instances relative to it). Everything is done by one thread of ours,
-//! below normal priority, from copies taken at the title's calls: the title's threads only copy
+//! instances' space, which is the camera's (the title places its instances relative to it). Everything is done by threads of ours
+//! below normal priority (one that keeps the bottom levels, [`THREADS`] that place a grid), from copies taken at the title's calls: the title's threads only copy
 //! the descriptions (a few hundred bytes a structure, the instance array at most five times a
 //! second). Nothing is recorded on the GPU yet and nothing the title sees changes: the grid is
 //! counted in the log and, with `LARP_RT_PROXY_DUMP=<folder>`, written there every
@@ -35,6 +35,11 @@ const DUMP_MOST: u64 = 30;
 const MOST_TRIANGLES: u64 = 3 << 20;
 /// A bottom level's triangles, at most.
 const MOST_IN_ONE: usize = 1 << 20;
+/// Triangles in a run with bounds of its own ([`Bottom::runs`]): a large piece (terrain, a
+/// building) that only partly meets the grid is placed by its runs that do.
+const RUN: usize = 64;
+/// Threads that place a top level's instances.
+const THREADS: usize = 4;
 
 /// One geometry of a bottom level as the title describes it (title addresses).
 pub(crate) struct Geo {
@@ -67,13 +72,36 @@ struct Bottom {
     triangles: u64,
     centre: [f32; 3],
     radius: f32,
+    /// The centre and radius, in its own space, of each [`RUN`] of `tris`.
+    runs: Vec<([f32; 3], f32)>,
+}
+
+/// The bounds of each [`RUN`] of quantised triangles.
+fn runs_of(lo: [f32; 3], step: [f32; 3], tris: &[[u16; 9]]) -> Vec<([f32; 3], f32)> {
+    tris.chunks(RUN)
+        .map(|run| {
+            let mut a = [u16::MAX; 3];
+            let mut b = [0u16; 3];
+            for t in run {
+                for i in 0..9 {
+                    a[i % 3] = a[i % 3].min(t[i]);
+                    b[i % 3] = b[i % 3].max(t[i]);
+                }
+            }
+            let a: [f32; 3] = std::array::from_fn(|k| lo[k] + f32::from(a[k]) * step[k]);
+            let b: [f32; 3] = std::array::from_fn(|k| lo[k] + f32::from(b[k]) * step[k]);
+            let centre = std::array::from_fn(|k| (a[k] + b[k]) / 2.0);
+            let radius = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt() / 2.0;
+            (centre, radius)
+        })
+        .collect()
 }
 
 static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static C: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -90,10 +118,12 @@ const C_KNOWN: usize = 12;
 const C_UNREADABLE_INDICES: usize = 13;
 const C_MISSING: usize = 14;
 const C_FULL: usize = 15;
+/// Top levels passed over for a newer one that had queued behind them.
+const C_TOPS_PASSED: usize = 16;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<Msg>(8192);
+        let (tx, rx) = sync_channel::<Msg>(32768);
         match std::thread::Builder::new().name("aura-rt-proxy".into()).spawn(move || worker(rx)) {
             Ok(_) => Some(tx),
             Err(e) => {
@@ -143,21 +173,20 @@ pub(crate) fn note_camera(matrix: [[f32; 4]; 4]) {
     *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrix);
 }
 
-fn worker(rx: Receiver<Msg>) {
+/// The grid's threads run below the title's.
+fn lower_priority() {
     #[cfg(windows)]
     // SAFETY: lowers this thread's own priority.
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+}
+
+fn worker(rx: Receiver<Msg>) {
+    lower_priority();
     let mut bottoms: HashMap<u64, Arc<Bottom>> = HashMap::new();
     let mut kept: u64 = 0;
-    // Triangles are counted once however many names share them.
-    let forget = |b: Arc<Bottom>, kept: &mut u64| {
-        if Arc::strong_count(&b) == 1 {
-            *kept = kept.saturating_sub(b.tris.len() as u64);
-        }
-    };
     let mut grid = vec![0u64; NX * NY * NZ / 64];
     // Each run in a folder of its own, by its start.
     let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -170,86 +199,145 @@ fn worker(rx: Receiver<Msg>) {
     let mut dumped = 0u64;
     let mut last_dump: Option<Instant> = None;
     while let Ok(m) = rx.recv() {
-        match m {
-            Msg::Bottom(dest, geos) => {
-                let began = Instant::now();
-                let triangles: u64 = geos.iter().map(|g| u64::from(if g.iformat != 0 { g.indices } else { g.vertices }) / 3).sum();
-                // A bottom level rebuilt with as many triangles (a character's or a vehicle's,
-                // each frame) keeps its shape: in its own space it barely moves.
-                if bottoms.get(&dest).is_some_and(|b| b.triangles == triangles) {
-                    continue;
+        let Msg::Top(mut instances) = m else {
+            keep(m, &mut bottoms, &mut kept);
+            continue;
+        };
+        // A grid takes longer than the title's calls come: what queued meanwhile is taken
+        // first, and only the newest top level is placed.
+        while let Ok(next) = rx.try_recv() {
+            match next {
+                Msg::Top(newer) => {
+                    instances = newer;
+                    C[C_TOPS_PASSED].fetch_add(1, Relaxed);
                 }
-                if kept >= MOST_TRIANGLES {
-                    C[C_FULL].fetch_add(1, Relaxed);
-                    continue;
-                }
-                if let Some(b) = shape(&geos, triangles) {
-                    kept += b.tris.len() as u64;
-                    C[C_BOTTOMS].fetch_add(1, Relaxed);
-                    C[C_TRIANGLES].fetch_add(b.tris.len() as u64, Relaxed);
-                    if let Some(old) = bottoms.insert(dest, Arc::new(b)) {
-                        forget(old, &mut kept);
-                    }
-                }
-                C[C_BOTTOM_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                other => keep(other, &mut bottoms, &mut kept),
             }
-            Msg::Copy(dest, source) => {
-                if dest != source
-                    && let Some(b) = bottoms.get(&source).cloned()
-                    && let Some(old) = bottoms.insert(dest, b)
-                {
-                    forget(old, &mut kept);
-                }
-            }
-            Msg::Freed(at) => {
-                if let Some(old) = bottoms.remove(&at) {
-                    forget(old, &mut kept);
-                }
-            }
-            Msg::Released(from, to) => {
-                let gone: Vec<u64> = bottoms.keys().copied().filter(|&at| at >= from && at < to).collect();
-                for at in gone {
-                    if let Some(old) = bottoms.remove(&at) {
-                        forget(old, &mut kept);
-                    }
-                }
-            }
-            Msg::Top(instances) => {
-                let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
-                if camera.is_none() {
-                    C[C_NO_CAMERA].fetch_add(1, Relaxed);
-                }
-                let began = Instant::now();
-                // The instances' space is the camera's: the grid stands about its origin.
-                let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
-                grid.iter_mut().for_each(|w| *w = 0);
-                let placed = fill(&mut grid, origin, &instances, &bottoms);
-                let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
-                C[C_FILLS].fetch_add(1, Relaxed);
-                C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-                C[C_OCCUPIED].store(occupied, Relaxed);
-                C[C_PLACED].store(placed, Relaxed);
-                if let Some(dir) = &dump
-                    && dumped < DUMP_MOST
-                    && last_dump.is_none_or(|t| t.elapsed().as_secs() >= DUMP_EVERY_S)
-                {
-                    last_dump = Some(Instant::now());
-                    dumped += 1;
-                    let camera = camera.unwrap_or([[0.0; 4]; 4]);
-                    write_dump(dir, dumped, origin, &camera, placed, &instances, &grid);
-                }
-            }
+        }
+        let camera = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+        if camera.is_none() {
+            C[C_NO_CAMERA].fetch_add(1, Relaxed);
+        }
+        let began = Instant::now();
+        // The instances' space is the camera's: the grid stands about its origin.
+        let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
+        grid.iter_mut().for_each(|w| *w = 0);
+        let placed = fill(&mut grid, origin, &instances, &bottoms);
+        let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
+        C[C_FILLS].fetch_add(1, Relaxed);
+        C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        C[C_OCCUPIED].store(occupied, Relaxed);
+        C[C_PLACED].store(placed, Relaxed);
+        if let Some(dir) = &dump
+            && dumped < DUMP_MOST
+            && last_dump.is_none_or(|t| t.elapsed().as_secs() >= DUMP_EVERY_S)
+        {
+            last_dump = Some(Instant::now());
+            dumped += 1;
+            let camera = camera.unwrap_or([[0.0; 4]; 4]);
+            write_dump(dir, dumped, origin, &camera, placed, &instances, &grid);
         }
         C[C_TRIS_KEPT].store(kept, Relaxed);
         C[C_KNOWN].store(bottoms.len() as u64, Relaxed);
     }
 }
 
+/// Triangles are counted once however many names share them.
+fn forget(b: Arc<Bottom>, kept: &mut u64) {
+    if Arc::strong_count(&b) == 1 {
+        *kept = kept.saturating_sub(b.tris.len() as u64);
+    }
+}
+
+/// What a message other than a top level changes in the bottom levels kept.
+fn keep(m: Msg, bottoms: &mut HashMap<u64, Arc<Bottom>>, kept: &mut u64) {
+    match m {
+        Msg::Bottom(dest, geos) => {
+            let began = Instant::now();
+            let triangles: u64 = geos.iter().map(|g| u64::from(if g.iformat != 0 { g.indices } else { g.vertices }) / 3).sum();
+            // A bottom level rebuilt with as many triangles (a character's or a vehicle's,
+            // each frame) keeps its shape: in its own space it barely moves.
+            if bottoms.get(&dest).is_some_and(|b| b.triangles == triangles) {
+                return;
+            }
+            if *kept >= MOST_TRIANGLES {
+                C[C_FULL].fetch_add(1, Relaxed);
+                return;
+            }
+            if let Some(b) = shape(&geos, triangles) {
+                *kept += b.tris.len() as u64;
+                C[C_BOTTOMS].fetch_add(1, Relaxed);
+                C[C_TRIANGLES].fetch_add(b.tris.len() as u64, Relaxed);
+                C[C_BOTTOM_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                if let Some(old) = bottoms.insert(dest, Arc::new(b)) {
+                    forget(old, kept);
+                }
+            }
+        }
+        Msg::Copy(dest, source) => {
+            if dest != source
+                && let Some(b) = bottoms.get(&source).cloned()
+                && let Some(old) = bottoms.insert(dest, b)
+            {
+                forget(old, kept);
+            }
+        }
+        Msg::Freed(at) => {
+            if let Some(old) = bottoms.remove(&at) {
+                forget(old, kept);
+            }
+        }
+        Msg::Released(from, to) => {
+            let gone: Vec<u64> = bottoms.keys().copied().filter(|&at| at >= from && at < to).collect();
+            for at in gone {
+                if let Some(old) = bottoms.remove(&at) {
+                    forget(old, kept);
+                }
+            }
+        }
+        Msg::Top(_) => {}
+    }
+}
+
 /// Places in `grid` (origin: its first cell) every triangle of the instances that meets it; the
-/// instances placed.
+/// instances placed. [`THREADS`] threads take every [`THREADS`]th instance each, in grids of their
+/// own that are joined after.
 fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
+    let parts: Vec<(Vec<u64>, u64, u64)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                scope.spawn(move || {
+                    lower_priority();
+                    let mut own = vec![0u64; NX * NY * NZ / 64];
+                    let (placed, missing) = fill_some(&mut own, origin, instances.iter().skip(t).step_by(THREADS), bottoms);
+                    (own, placed, missing)
+                })
+            })
+            .collect();
+        threads.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let (mut placed, mut missing) = (0, 0);
+    for (own, p, m) in parts {
+        for (w, o) in grid.iter_mut().zip(own) {
+            *w |= o;
+        }
+        placed += p;
+        missing += m;
+    }
+    C[C_MISSING].store(missing, Relaxed);
+    placed
+}
+
+/// [`fill`] for some of the instances: those placed and those whose bottom level is not known.
+fn fill_some<'a>(
+    grid: &mut [u64],
+    origin: [i32; 3],
+    instances: impl Iterator<Item = &'a [u32; 16]>,
+    bottoms: &HashMap<u64, Arc<Bottom>>,
+) -> (u64, u64) {
     let lo = origin.map(|o| o as f32 * CELL);
     let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
+    let outside = |c: [f32; 3], r: f32| !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]);
     let mut placed = 0;
     let mut missing = 0;
     let mut cells: Vec<[i32; 3]> = Vec::with_capacity(4096);
@@ -277,33 +365,35 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
         let scale = (0..3)
             .map(|r| (m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]).sqrt())
             .fold(0f32, f32::max);
-        let c = at(b.centre);
-        let r = b.radius * scale + CELL;
-        if !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]) {
+        if outside(at(b.centre), b.radius * scale + CELL) {
             continue;
         }
         placed += 1;
-        for t in &b.tris {
-            let corner = |i: usize| -> [f32; 3] { at(std::array::from_fn(|k| b.lo[k] + f32::from(t[3 * i + k]) * b.step[k])) };
-            let (p, q, s) = (corner(0), corner(1), corner(2));
-            if (0..3).any(|k| p[k].max(q[k]).max(s[k]) < lo[k] || p[k].min(q[k]).min(s[k]) > hi[k]) {
+        for (run, &(centre, radius)) in b.tris.chunks(RUN).zip(&b.runs) {
+            if outside(at(centre), radius * scale + CELL) {
                 continue;
             }
-            cells.clear();
-            sample(p, q, s, &mut cells);
-            for cell in &cells {
-                let x = i64::from(cell[0]) - i64::from(origin[0]);
-                let y = i64::from(cell[1]) - i64::from(origin[1]);
-                let z = i64::from(cell[2]) - i64::from(origin[2]);
-                if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
-                    let i = (z as usize * NY + y as usize) * NX + x as usize;
-                    grid[i / 64] |= 1 << (i % 64);
+            for t in run {
+                let corner = |i: usize| -> [f32; 3] { at(std::array::from_fn(|k| b.lo[k] + f32::from(t[3 * i + k]) * b.step[k])) };
+                let (p, q, s) = (corner(0), corner(1), corner(2));
+                if (0..3).any(|k| p[k].max(q[k]).max(s[k]) < lo[k] || p[k].min(q[k]).min(s[k]) > hi[k]) {
+                    continue;
+                }
+                cells.clear();
+                sample(p, q, s, &mut cells);
+                for cell in &cells {
+                    let x = i64::from(cell[0]) - i64::from(origin[0]);
+                    let y = i64::from(cell[1]) - i64::from(origin[1]);
+                    let z = i64::from(cell[2]) - i64::from(origin[2]);
+                    if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
+                        let i = (z as usize * NY + y as usize) * NX + x as usize;
+                        grid[i / 64] |= 1 << (i % 64);
+                    }
                 }
             }
         }
     }
-    C[C_MISSING].store(missing, Relaxed);
-    placed
+    (placed, missing)
 }
 
 /// A bottom level's triangles, quantised in its bounds; `None` if none could be read.
@@ -338,7 +428,8 @@ fn shape(geos: &[Geo], triangles: u64) -> Option<Bottom> {
     let tris: Vec<[u16; 9]> = all.iter().map(|c| std::array::from_fn(|i| q(c[i / 3][i % 3], i % 3))).collect();
     let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let radius = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt() / 2.0;
-    Some(Bottom { lo, step, tris, triangles, centre, radius })
+    let runs = runs_of(lo, step, &tris);
+    Some(Bottom { lo, step, tris, triangles, centre, radius, runs })
 }
 
 /// The cells a triangle touches: points over it no further apart than 0.7 of a cell (at most
@@ -593,6 +684,7 @@ pub(crate) fn report() {
         unreadable_vertices = take(C_UNREADABLE_VERTICES),
         unreadable_indices = take(C_UNREADABLE_INDICES),
         dropped = take(C_DROPPED),
+        grids_passed = take(C_TOPS_PASSED),
         full = take(C_FULL),
         no_camera = take(C_NO_CAMERA),
         eye = ?camera.map(|m| [m[3][0], m[3][1], m[3][2]]),
@@ -639,7 +731,8 @@ mod tests {
         let step: [f32; 3] = std::array::from_fn(|k| ((5.0f32.max(c[2][k]) - lo[k]) / 65535.0).max(1e-6));
         let q = |v: f32, k: usize| ((v - lo[k]) / step[k]).round().clamp(0.0, 65535.0) as u16;
         let tris = vec![std::array::from_fn(|i| q(c[i / 3][i % 3], i % 3))];
-        let b = Arc::new(Bottom { lo, step, tris, triangles: 1, centre: [0.0, 0.0, -1.2], radius: 7.1 });
+        let runs = runs_of(lo, step, &tris);
+        let b = Arc::new(Bottom { lo, step, tris, triangles: 1, centre: [0.0, 0.0, -1.2], radius: 7.1, runs });
         let mut bottoms = HashMap::new();
         bottoms.insert(0x2000u64, b);
         let mut d = [0u32; 16];

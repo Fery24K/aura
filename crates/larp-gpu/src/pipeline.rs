@@ -64,8 +64,8 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
-    /// A program the ambient stand-in follows (`crate::ambient_rdna1`, AURA).
-    pub(crate) ambient: Option<crate::ambient_rdna1::Role>,
+    /// Its parts in the stand-ins for traced light (`crate::ambient`, `crate::mirror`; from Darner).
+    pub(crate) lighting: crate::ambient::Parts,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
@@ -175,7 +175,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
-                ambient: if stage == "compute" { crate::ambient_rdna1::role(bytes) } else { None },
+                lighting: crate::ambient::Parts::of(stage, bytes),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -613,7 +613,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
-        ambient: None,
+        lighting: crate::ambient::Parts::default(),
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),
@@ -1335,7 +1335,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), ambient: None, builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

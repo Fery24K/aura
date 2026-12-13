@@ -1671,8 +1671,7 @@ pub(crate) struct Record {
 
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
-/// what a staged view is found by (`stage`).
-#[cfg(feature = "diagnostics")]
+/// what a staged view is found by (`stage`). (AURA: in every build, for `crate::ambient`'s views.)
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
