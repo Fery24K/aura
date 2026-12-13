@@ -1171,6 +1171,31 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// AURA: the controls of an exported settings file (F10 > Import settings): each `key = value`
+/// whose key the file or the Controls tab knows is put in `bindings.ini`, in one write; if the
+/// result does not parse, nothing changes. The keys taken.
+pub(crate) fn import_bindings(pairs: &[(String, String)]) -> Result<usize, String> {
+    let mut taken = 0;
+    save_edit(|text| {
+        let known: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_ascii_lowercase()))
+            .collect();
+        let mut out = text.to_owned();
+        for (key, value) in pairs {
+            if known.contains(&key.to_ascii_lowercase()) || CONTROLS.iter().any(|c| c.key.eq_ignore_ascii_case(key)) {
+                out = upsert_ini_key(&out, key, &[], value);
+                taken += 1;
+            }
+        }
+        parse_bindings(&out, true)?;
+        Ok(out)
+    })?;
+    Ok(taken)
+}
+
 pub(crate) fn bindings_path() -> Option<PathBuf> {
     store().map(|live| live.path.clone())
 }

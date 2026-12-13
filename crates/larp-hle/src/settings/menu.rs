@@ -45,6 +45,108 @@ const ABOUT_ROWS: usize = 2;
 const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+
+/// AURA: the Picture page ends with two actions, as AURA's earlier F10 had: export the menu's
+/// settings and the controls to [`SHARE_FILE`] beside `settings.ini`, and import them from it.
+const SHARE_FILE: &str = "larp-settings-export.ini";
+const SHARE_ROWS: [&str; 2] = ["Export settings", "Import settings"];
+const SHARE_ABOUT: [&str; 2] = [
+    "Writes the settings of this menu and the controls to larp-settings-export.ini beside settings.ini, to share them or keep a copy.",
+    "Reads larp-settings-export.ini beside settings.ini: its settings and controls replace these; unknown keys and values are left out.",
+];
+
+/// The action rows after page `page`'s options.
+fn share_rows(page: usize) -> usize {
+    if PAGES.get(page) == Some(&Page::Picture) { SHARE_ROWS.len() } else { 0 }
+}
+
+fn share_path(s: &State) -> std::path::PathBuf {
+    s.path.with_file_name(SHARE_FILE)
+}
+
+/// Writes the options' values that are not the default and the controls to [`SHARE_FILE`].
+fn export(s: &State) -> String {
+    let mut out = String::from(
+        "; F10 settings and controls, exported. F10 > Picture > Import settings reads this file\n\
+         ; when it lies beside settings.ini.\n[larp-settings]\nformat = larp-settings\nversion = 1\n\n[settings]\n",
+    );
+    let mut settings = 0;
+    for opt in &s.opts {
+        if let Some(i) = opt.wanted {
+            out.push_str(&format!("{} = {}\n", opt.def.key, opt.def.choices[i].text));
+            settings += 1;
+        }
+    }
+    out.push_str("\n[controls]\n");
+    let mut controls = 0;
+    if let Some(text) = mnk::bindings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') || !line.contains('=') {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            controls += 1;
+        }
+    }
+    let path = share_path(s);
+    match save(&path, &out) {
+        Ok(()) => format!("Exported {settings} settings and {controls} controls to {SHARE_FILE}."),
+        Err(e) => format!("Not exported to {SHARE_FILE} ({e})."),
+    }
+}
+
+/// Reads [`SHARE_FILE`]: each setting through the menu's own change, the controls in one write.
+fn import(s: &mut State) -> String {
+    let Ok(text) = std::fs::read_to_string(share_path(s)) else {
+        return format!("No {SHARE_FILE} beside settings.ini to import.");
+    };
+    let (mut section, mut settings, mut skipped) = (String::new(), 0, 0);
+    let mut controls = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim(), value.trim());
+        match section.as_str() {
+            "settings" => {
+                let Some(o) = s.opts.iter().position(|o| o.def.key.eq_ignore_ascii_case(key)) else {
+                    skipped += 1;
+                    continue;
+                };
+                let def = s.opts[o].def;
+                let to = if value.eq_ignore_ascii_case("default") {
+                    Some(None)
+                } else {
+                    def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)).map(Some)
+                };
+                match to {
+                    Some(to) if s.opts[o].env.is_none() && !hidden(def, index(to)) => {
+                        change(s, o, to);
+                        settings += 1;
+                    }
+                    _ => skipped += 1,
+                }
+            }
+            "controls" => controls.push((key.to_owned(), value.to_owned())),
+            _ => {}
+        }
+    }
+    let controls = if controls.is_empty() {
+        "no controls".to_owned()
+    } else {
+        match mnk::import_bindings(&controls) {
+            Ok(n) => format!("{n} controls"),
+            Err(e) => format!("controls not changed ({e})"),
+        }
+    };
+    format!("Imported {settings} settings and {controls} ({skipped} left out).")
+}
 const CONTROLS_PAGE: usize = 2;
 const PAGE_COUNT: usize = 3;
 
@@ -545,7 +647,29 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let total = list.len() + share_rows(page);
+    let at = s.menu.cursor[page].min(total.saturating_sub(1));
+    if at >= list.len() && at < total {
+        // Export / Import (AURA).
+        if act & UP != 0 {
+            s.menu.cursor[page] = (at + total - 1) % total;
+        } else if act & DOWN != 0 {
+            s.menu.cursor[page] = (at + 1) % total;
+        } else if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.note = None;
+            s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.note = None;
+            s.menu.page = (page + 1) % PAGE_COUNT;
+        } else if act & CONFIRM != 0 {
+            s.menu.note = Some(if at == list.len() { export(s) } else { import(s) });
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        scroll(s);
+        return;
+    }
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
@@ -566,9 +690,9 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
-        s.menu.cursor[page] = (at + list.len() - 1) % list.len();
+        s.menu.cursor[page] = (at + total - 1) % total;
     } else if act & DOWN != 0 {
-        s.menu.cursor[page] = (at + 1) % list.len();
+        s.menu.cursor[page] = (at + 1) % total;
     } else if act & (LEFT | PREV_PAGE) != 0 {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
@@ -596,6 +720,11 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
+    scroll(s);
+}
+
+/// Keeps the cursor of the page shown inside the rows shown.
+fn scroll(s: &mut State) {
     let page = s.menu.page;
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
@@ -876,7 +1005,8 @@ fn show(s: &State) {
         return;
     }
     let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let total = list.len() + share_rows(page);
+    let at = s.menu.cursor[page].min(total.saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
@@ -888,13 +1018,26 @@ fn show(s: &State) {
         Band::Plain,
         vec![
             span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, total), Tone::Dim),
         ],
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
+            let share = (top + slot).checked_sub(list.len()).filter(|&i| i < share_rows(page));
+            rows.push(match share {
+                Some(i) => {
+                    let selected = top + slot == at;
+                    row(
+                        if selected { Band::Selected } else { Band::Plain },
+                        vec![
+                            span(LABEL_AT, SHARE_ROWS[i], if selected { Tone::Heading } else { Tone::Text }),
+                            span(VALUE_AT, SHARE_FILE, Tone::Value),
+                        ],
+                    )
+                }
+                None => row(Band::Plain, Vec::new()),
+            });
             continue;
         };
         let opt = &s.opts[o];
@@ -932,7 +1075,12 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let share_about = at.checked_sub(list.len()).and_then(|i| SHARE_ABOUT.get(i)).filter(|_| share_rows(page) > 0);
+    let mut about = match (selected, share_about) {
+        (Some(o), _) => wrap(o.def.about, (COLUMNS - 2) as usize),
+        (None, Some(text)) => wrap(text, (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
