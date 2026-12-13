@@ -142,6 +142,34 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// AURA: what a failed creation of an upload or shared buffer (`E_OUTOFMEMORY`) does before
+/// it tries once more: every empty block of the three pools goes back to the system now (no
+/// spares kept), and the texture pool stops placing into its sparse blocks until the card
+/// has room again. An RX 580 8 GB on a 16 GB PC (issue Mugiwara777/testes#8) crashed while
+/// pipelines were made with 8.8 GB in use against a 7.4 GB budget (6.4 GB of it in shared
+/// memory) and the pool's blocks held 2.3 GB free: about a hundred upload buffers refused in
+/// a second, then a list that could not close. `try_lock` only: the caller may be inside a
+/// pool. Whether a pool was reached.
+pub(crate) fn emergency_release() -> bool {
+    let tick = now();
+    SPARES.store(0, Ordering::Relaxed);
+    let mut reached = false;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.drain_sparse = true;
+        pool.reclaim(tick.saturating_add(REST), 0, true);
+        reached = true;
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick.saturating_add(REST), 0, true);
+        reached = true;
+    }
+    if let Ok(mut pool) = EXACT_BUFFERS.try_lock() {
+        pool.reclaim(tick.saturating_add(REST), 0, true);
+        reached = true;
+    }
+    reached
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     spares_for(memory, keep, block_bytes(), spare_kept_override())
 }

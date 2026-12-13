@@ -1390,6 +1390,34 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
+thread_local! {
+    /// Inside [`out_of_memory_retry`]'s second try on this thread.
+    static RETRYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// AURA: a buffer refused for want of memory (`E_OUTOFMEMORY`) is asked for once more after
+/// the pools give their empty blocks back ([`crate::pool::emergency_release`]); `again` is
+/// the same creation. `None`: not that error, already a second try, or refused again.
+fn out_of_memory_retry(
+    error: &windows::core::Error,
+    again: impl FnOnce() -> Option<(ID3D12Resource, *mut u8)>,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY || RETRYING.get() {
+        return None;
+    }
+    if !crate::pool::emergency_release() {
+        return None;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("out of memory for a buffer: the pools' empty blocks given back, asked once more");
+    });
+    RETRYING.set(true);
+    let made = again();
+    RETRYING.set(false);
+    made
+}
+
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     if let Some(host) = host() {
@@ -13778,6 +13806,9 @@ impl Host {
                 Some((b, data.cast()))
             }
             Err(e) => {
+                if let Some(again) = out_of_memory_retry(&e, || self.upload_buffer(size)) {
+                    return Some(again);
+                }
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
@@ -15402,6 +15433,9 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                if let Some(again) = out_of_memory_retry(&e, || self.shared_buffer_inner(size, explicit_resident)) {
+                    return Some(again);
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

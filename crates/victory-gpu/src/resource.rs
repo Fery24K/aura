@@ -2110,7 +2110,11 @@ pub(crate) fn vram_margin_bytes() -> u64 {
         std::env::var("VICTORY_VRAM_MARGIN_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(0, |mb| mb << 20)
+            // AURA: on by default (512 MB) in the RX 580 build, whose cards have 8 GB at
+            // most: with no line the card stood 1.3-1.4 GB past its budget while pipelines
+            // were made, and that spills to shared memory (issue Mugiwara777/testes#8).
+            // `VICTORY_VRAM_MARGIN_MB=0` turns it off.
+            .map_or(512 << 20, |mb| mb << 20)
     })
 }
 
