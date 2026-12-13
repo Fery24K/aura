@@ -128,6 +128,7 @@ pub fn soft_rt_miss() -> bool {
 pub const SWITCHES: &[&str] = &[
     "LARP_SOFT_RT",
     "LARP_SOFT_RT_MISS",
+    "LARP_SOFT_RT_SUN_GI",
     "LARP_CLASSIFIER_UINT",
     "LARP_F16_NATIVE",
     "LARP_INTERP_HIGH_HALF",

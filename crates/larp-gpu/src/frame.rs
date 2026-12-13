@@ -194,6 +194,73 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// AURA's even pacing (`LARP_EVEN_PACE`, on; `0` turns it off). Below the cap a frame
+/// begins as soon as the last ends, so its length is the work's: on a GTX 1660 at about 25
+/// fps one frame took 25 ms and the next 45 (the change from one to the next: 95th
+/// percentile 26-35 ms), which shows as judder at any rate. A frame that would begin sooner
+/// than the steady length of the frames before it waits to it: the 45th percentile of the
+/// last [`PACE_FRAMES`] frames' lengths, never under the clock's interval nor over
+/// [`PACE_MOST`] (a slow scene is not held further). Long frames (a hitch) are above the
+/// percentile and change nothing.
+const PACE_FRAMES: usize = 32;
+const PACE_MOST: Duration = Duration::from_micros(66_667);
+
+struct Pace {
+    last: Option<Instant>,
+    lengths: [u32; PACE_FRAMES],
+    n: usize,
+    at: usize,
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace { last: None, lengths: [0; PACE_FRAMES], n: 0, at: 0 });
+
+fn even_pace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_EVEN_PACE").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// The steady length of `lengths` (microseconds): its 45th percentile, a little under the
+/// median, so the rate stays near what the card makes while the short frames are evened.
+fn steady_length(lengths: &[u32]) -> u32 {
+    let mut sorted = lengths.to_vec();
+    sorted.sort_unstable();
+    sorted[(sorted.len() * 45 / 100).min(sorted.len() - 1)]
+}
+
+/// How long the frame about to begin is held for an even pace (see [`PACE_FRAMES`]).
+fn even_hold(interval: Duration) -> Duration {
+    if !even_pace_on() {
+        return Duration::ZERO;
+    }
+    let pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(last) = pace.last else { return Duration::ZERO };
+    if pace.n < PACE_FRAMES / 2 {
+        return Duration::ZERO;
+    }
+    let steady = Duration::from_micros(u64::from(steady_length(&pace.lengths[..pace.n])));
+    let target = steady.clamp(interval, PACE_MOST.max(interval));
+    target.saturating_sub(last.elapsed())
+}
+
+/// A frame began now: its predecessor's length joins the record.
+fn frame_began() {
+    let now = Instant::now();
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = pace.last {
+        let us = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
+        // A pause (a load, the menu) is no frame of the scene's.
+        if us < 1_000_000 {
+            let at = pace.at;
+            pace.lengths[at] = us;
+            pace.at = (at + 1) % PACE_FRAMES;
+            pace.n = (pace.n + 1).min(PACE_FRAMES);
+        }
+    }
+    pace.last = Some(now);
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -228,6 +295,11 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // An even pace (`even_hold`): a blocking origin wait holds a frame that would begin
+    // sooner than the frames before it.
+    if origin && limit >= clock_interval() {
+        wait = wait.max(even_hold(clock_interval()));
+    }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -247,6 +319,9 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        if hr == S_OK {
+            frame_began();
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -337,5 +412,16 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod even_pace_tests {
+    #[test]
+    fn the_steady_length_sits_under_the_median_and_ignores_a_hitch() {
+        let v: Vec<u32> = (0..32).map(|i| 20_000 + i * 1_000).collect();
+        assert_eq!(super::steady_length(&v), 34_000);
+        let hitch: Vec<u32> = (0..32).map(|i| if i == 5 { 900_000 } else { 35_000 }).collect();
+        assert_eq!(super::steady_length(&hitch), 35_000);
     }
 }

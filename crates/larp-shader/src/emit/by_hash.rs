@@ -338,6 +338,23 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// 5b8d3c9 (ka1qux, larp #4426), GPL-3.0.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// AURA: under `LARP_SOFT_RT_MISS` every walk answers a miss, so a ray that only asks
+/// whether the sun reaches a point says yes everywhere, indoors too. For the irradiance
+/// cache's sun visibility (`IrradianceCache_ShadowTrace_WithFar`) that lit every room's
+/// indirect light and fog by the sun in daytime (white rooms, blown-out windows; gone at
+/// night). Its walks answer a hit instead: the sun's bounce is left to the cascaded shadow
+/// maps' direct light, and the sky's to the gather, which still answers a miss.
+/// `LARP_SOFT_RT_SUN_GI=1` gives the old answer.
+const OCCLUDED_WALKS: &[u64] = &[0xf607_780a_a8e5_02d0];
+
+fn occluded_walks_of(h: u64) -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let old = *OLD.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT_SUN_GI").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    });
+    !old && crate::soft_rt_miss() && OCCLUDED_WALKS.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -361,6 +378,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`OCCLUDED_WALKS`].
+    pub occluded_walks: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -382,6 +401,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        occluded_walks: occluded_walks_of(h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -412,6 +432,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            occluded_walks: false,
             uint_buffer: None,
         }) };
 }
@@ -558,7 +579,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, rounded_points, occluded_walks, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -585,6 +606,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if rounded_points {
             f.u64(10);
+        }
+        if occluded_walks {
+            f.u64(11);
         }
         any = true;
     }

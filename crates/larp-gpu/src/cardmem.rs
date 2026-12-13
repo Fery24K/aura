@@ -293,6 +293,9 @@ pub(crate) struct Pressure {
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
+    /// The most the card past its target raises the pressure to: [`CARD_OVER_MOST`], or
+    /// [`SMALL_CARD_OVER_MOST`] on a card under [`SMALL_CARD`].
+    card_most: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -311,6 +314,27 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// AURA: on a card under [`SMALL_CARD`] the card past its target raises the pressure one
+/// level further (the near band thinned by one level too). At level 2 a 6 GB GTX 1660 stayed
+/// past its budget for a whole session (5.2-5.4 GB used against 5.18, 1.3 GB of the
+/// process's memory in shared system memory), and what Windows moves out to system memory
+/// is read over PCIe: the game stopped for 150 ms to over a second about every twenty
+/// seconds while walking or driving. At the render sizes such a card runs (960x544 and the
+/// like) the near textures' finest level is seldom sampled.
+const SMALL_CARD_OVER_MOST: u32 = 3;
+const SMALL_CARD: u64 = 7 << 30;
+
+/// [`Pressure::card_most`] for this card (`LARP_CARD_OVER_MOST` sets it, 2 to 4).
+fn card_over_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        if let Some(n) = std::env::var("LARP_CARD_OVER_MOST").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            return n.clamp(CARD_OVER_MOST, MOST_PRESSURE);
+        }
+        let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+        if physical != 0 && physical < SMALL_CARD { SMALL_CARD_OVER_MOST } else { CARD_OVER_MOST }
+    })
+}
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -324,7 +348,8 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure =
+        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, card_most: CARD_OVER_MOST };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
@@ -333,7 +358,7 @@ impl Pressure {
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
         // it would leave them blurred for good. Refusals raise to the top.
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let card_pressed = s.card_over && self.level < self.card_most;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
@@ -349,7 +374,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if s.pool_milli >= 900 || (s.card_over && self.level <= self.card_most) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
@@ -387,6 +412,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
+    p.card_most = card_over_most();
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());

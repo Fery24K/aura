@@ -92,3 +92,7 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
+/// What a triangle the ray hits returns for a walk answered by a hit (AURA,
+/// `by_hash::OCCLUDED_WALKS`): one metre out, inside the triangle.
+pub const HIT: [f32; 4] = [1.0, 1.0, 0.25, 0.25];
