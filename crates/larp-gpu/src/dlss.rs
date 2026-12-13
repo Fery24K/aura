@@ -150,7 +150,9 @@ pub fn render_pools_ready(width: u32, height: u32) {
 /// Limit native mode to the output presets through 1440p.
 fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
     console == Console::SeriesX
-        || (upscaler == DLSS
+        // AURA: FSR's and XeSS's native AA too, at the same sizes and pool checks as DLAA (the
+        // render size is the output's whichever upscaler takes it).
+        || (matches!(upscaler, DLSS | FSR | XESS)
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
 
@@ -2043,8 +2045,10 @@ mod tests {
             assert_eq!(resolved_scale(1.0, s, DLSS, output), QUALITY);
         }
         let ok = Some((1280, 720));
-        for backend in [OWN, FSR, XESS] {
-            assert_eq!(resolved_scale(1.0, s, backend, ok), QUALITY);
+        assert_eq!(resolved_scale(1.0, s, OWN, ok), QUALITY);
+        for backend in [FSR, XESS] {
+            assert_eq!(resolved_scale(1.0, s, backend, ok), 1.0);
+            assert_eq!(resolved_scale(1.0, s, backend, Some((3840, 2160))), QUALITY);
         }
         for scale in [0.98, 0.99] {
             assert_eq!(resolved_scale(scale, s, DLSS, ok), QUALITY);

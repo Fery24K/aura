@@ -1818,9 +1818,13 @@ mod host {
         if !focused() {
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08),
+        // and no gamepad keys (0xC3..=0xDA, `VK_GAMEPAD_*`): Windows reports a pad's buttons as
+        // those, and one that reads as held (a DualShock 4's D-pad up, 0xCB) was a key the
+        // keyboard never let go: the prompts went back to the keyboard's, the F10 menu kept the
+        // input from the title, and the title was given it as a key (AURA).
         let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|vk| !(0x10..=0x12).contains(vk) && !(0xC3..=0xDA).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
         key_states(held)
