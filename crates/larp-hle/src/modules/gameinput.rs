@@ -121,6 +121,20 @@ struct PadState {
 }
 
 impl PadState {
+    /// Whether the player did something on the pad since `before` (the last poll): a button
+    /// newly pressed, or a stick or trigger moved. A pad that only rests off centre (a worn
+    /// stick, a trigger that does not come back to 0) does nothing here: it is held off its
+    /// rest ([`Self::pressed`]) at every poll and would take the prompts from the keyboard and
+    /// mouse at every one (AURA).
+    fn moved_from(&self, before: &Self) -> bool {
+        if self.buttons & !before.buttons != 0 {
+            return true;
+        }
+        let now = [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y];
+        let was = [before.left_trigger, before.right_trigger, before.left_x, before.left_y, before.right_x, before.right_y];
+        now.iter().zip(was).any(|(&v, w)| (v.abs() > 0.5 && w.abs() <= 0.5) || (v.abs() > 0.25 && (v - w).abs() > 0.2))
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
         self.buttons != 0
@@ -217,6 +231,41 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+    }
+}
+
+/// The host's pads at the last poll: PlayStation's, the others' (for [`PadState::moved_from`]).
+static PADS_BEFORE: std::sync::Mutex<[PadState; 2]> = std::sync::Mutex::new([PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+}; 2]);
+/// A host pad did something at the last poll.
+static PAD_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says once in the log when a pad has rested off centre (or with a button down) for ten
+/// seconds without the player doing anything on it: a worn stick or a stuck button.
+fn note_resting(ps: &PadState, xbox: &PadState, moved: bool) {
+    static SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if moved || !(ps.pressed() || xbox.pressed()) {
+        *since = None;
+        return;
+    }
+    let at = *since.get_or_insert_with(Instant::now);
+    if at.elapsed() >= Duration::from_secs(10) {
+        SAID.call_once(|| {
+            tracing::warn!(
+                playstation = ?ps,
+                other = ?xbox,
+                "host pads: a pad rests off centre or with a button down, untouched for 10 s (a worn stick or a stuck button); it no longer takes the prompts nor holds the input after the F10 menu"
+            )
+        });
     }
 }
 
@@ -459,7 +508,10 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
             held |= action;
         }
     }
-    let anything = !keys.is_empty() || pad.pressed();
+    // Keys and buttons only: a stick or trigger resting off centre would keep the title's input
+    // shut after the menu closes (`menu::input_with_keys`'s swallow) until the window lost the
+    // focus (AURA).
+    let anything = !keys.is_empty() || pad.buttons != 0;
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     keys.retain(|key| key.virtual_key != 0x76);
@@ -839,15 +891,19 @@ impl Hub {
             }
             None
         };
-        let any_ps_pressed = pads
-            .iter()
-            .zip(ps_slots.iter())
-            .any(|(p, &is_ps)| is_ps && p.is_some_and(|s| s.pressed()))
-            || hid_ps_pad.is_some_and(|s| s.pressed());
-        let any_xbox_pressed = pads
-            .iter()
-            .zip(ps_slots.iter())
-            .any(|(p, &is_ps)| !is_ps && p.is_some_and(|s| s.pressed()));
+        // The prompts follow what the player did last (`moved_from`), not what rests off centre.
+        let ps_pads: [Option<PadState>; PADS] = std::array::from_fn(|i| pads[i].filter(|_| ps_slots[i]));
+        let xbox_pads: [Option<PadState>; PADS] = std::array::from_fn(|i| pads[i].filter(|_| !ps_slots[i]));
+        let ps_now = hid_ps_pad.map_or_else(|| merged(&ps_pads), |hid| with_keys(merged(&ps_pads), &hid));
+        let xbox_now = merged(&xbox_pads);
+        let (any_ps_pressed, any_xbox_pressed) = {
+            let mut before = PADS_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            let moved = (ps_now.moved_from(&before[0]), xbox_now.moved_from(&before[1]));
+            *before = [ps_now, xbox_now];
+            moved
+        };
+        PAD_MOVED.store(any_ps_pressed || any_xbox_pressed, Ordering::Relaxed);
+        note_resting(&ps_now, &xbox_now, any_ps_pressed || any_xbox_pressed);
         if any_ps_pressed {
             note_input(LastInput::PlayStationPad);
             menumouse::on_pad_activity();
@@ -924,7 +980,7 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !PAD_MOVED.load(Ordering::Relaxed) && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
@@ -1789,6 +1845,30 @@ pub(super) fn extended_scan_code(vk: u8, raw_scan: u32) -> u32 {
         raw_scan | 0xE000
     } else {
         raw_scan
+    }
+}
+
+#[cfg(test)]
+mod pad_moved_tests {
+    use super::PadState;
+
+    #[test]
+    fn a_stick_resting_off_centre_is_not_the_player() {
+        let worn = PadState { left_x: 0.31, right_trigger: 0.27, ..Default::default() };
+        let jitter = PadState { left_x: 0.33, right_trigger: 0.26, ..Default::default() };
+        assert!(worn.pressed());
+        assert!(!jitter.moved_from(&worn));
+    }
+
+    #[test]
+    fn a_new_button_or_a_push_is_the_player() {
+        let rest = PadState { left_x: 0.31, ..Default::default() };
+        assert!(PadState { buttons: 1, ..rest }.moved_from(&rest));
+        assert!(PadState { left_x: 0.9, ..rest }.moved_from(&rest));
+        assert!(PadState { right_y: -0.8, ..rest }.moved_from(&rest));
+        // A button held on (no new press) is not.
+        let held = PadState { buttons: 1, ..rest };
+        assert!(!held.moved_from(&held));
     }
 }
 

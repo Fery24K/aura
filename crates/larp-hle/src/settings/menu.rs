@@ -124,6 +124,8 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
+    /// When it closed: the swallow lasts at most [`SWALLOW_MOST`] (AURA).
+    closed_at: Option<Instant>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -267,7 +269,16 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     if !s.menu.open {
         if s.menu.swallow && anything {
-            return true;
+            if s.menu.closed_at.is_none_or(|at| at.elapsed() < SWALLOW_MOST) {
+                return true;
+            }
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    keys = ?raw_vks,
+                    "settings menu: something was still held a second after it closed; the title gets the input again"
+                )
+            });
         }
         s.menu.swallow = false;
         return false;
@@ -295,6 +306,12 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// The longest the title is kept from the input after the menu closes, waiting for the key
+/// that closed it to be let go: a key or button that never reads as let go (a pad's stuck
+/// button, a key another program holds down) kept it from all input until the window lost the
+/// focus (AURA).
+const SWALLOW_MOST: Duration = Duration::from_millis(1000);
+
 fn close(s: &mut State) {
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
@@ -304,6 +321,7 @@ fn close(s: &mut State) {
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
+    s.menu.closed_at = Some(Instant::now());
     overlay::hide();
 }
 
