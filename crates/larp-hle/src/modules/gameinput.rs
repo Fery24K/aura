@@ -247,11 +247,16 @@ static PADS_BEFORE: std::sync::Mutex<[PadState; 2]> = std::sync::Mutex::new([Pad
 /// The keyboard's keys held at the last poll, as the host gave them (before the F10 menu's share).
 static RAW_KEYS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
-/// The first [`TRACE_MOST`] changes of the keys held, in the log: the keys the host gave, those
-/// the title is given, and the pad buttons and stick the keys make (`mnk`). Says whether a key
-/// is lost before the title or in it (AURA).
+/// With `LARP_INPUT_TRACE=1`, the first [`TRACE_MOST`] changes of the keys held, in the log: the
+/// keys the host gave, those the title is given, and the pad buttons and stick the keys make
+/// (`mnk`). Says whether a key is lost before the title or in it (AURA). Off unless asked: a log
+/// is shared, and the keys pressed are the player's.
 const TRACE_MOST: u32 = 400;
 fn trace_keys(given: &[KeyState], typed: &PadState, holding: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_INPUT_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
     static LAST: std::sync::Mutex<(Vec<u8>, Vec<u8>, u32)> = std::sync::Mutex::new((Vec::new(), Vec::new(), 0));
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.load(Ordering::Relaxed) >= TRACE_MOST {
