@@ -4147,6 +4147,17 @@ impl State {
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
                     }
+                    if srv && slot == larp_shader::emit::SLOT_VOXELS {
+                        // AURA: the voxel grid of the scene the shadow programs' walks march
+                        // (`crate::rtproxy`).
+                        let Some(gpu) = crate::rtproxy::voxels_address() else {
+                            once!("ray tracing proxies: a walk marches the voxel grid, which has no buffer: the program is left out");
+                            return false;
+                        };
+                        // SAFETY: an open list; the grid's buffers live as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
                         // Ours: the stage's table lists, a one-view table of
                         // the scratch chunk that holds them.

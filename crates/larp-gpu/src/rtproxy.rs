@@ -58,7 +58,8 @@ pub(crate) struct Geo {
 enum Msg {
     Bottom(u64, Vec<Geo>),
     Copy(u64, u64),
-    Top(Vec<[u32; 16]>),
+    /// The instances, and the camera's position when the title gave them.
+    Top(Vec<[u32; 16]>, Option<[f32; 3]>),
     Freed(u64),
     Released(u64, u64),
 }
@@ -151,7 +152,8 @@ pub(crate) fn bottom(dest: u64, geos: Vec<Geo>) {
 }
 
 pub(crate) fn top(instances: Vec<[u32; 16]>) {
-    send(Msg::Top(instances));
+    let eye = (*CAMERA.lock().unwrap_or_else(|e| e.into_inner())).map(|m| [m[3][0], m[3][1], m[3][2]]);
+    send(Msg::Top(instances, eye));
 }
 
 /// A copy of the structure at `source` to `dest` (a compaction or a clone).
@@ -171,6 +173,144 @@ pub(crate) fn released(from: u64, to: u64) {
 /// that records its upscaler dispatch.
 pub(crate) fn note_camera(matrix: [[f32; 4]; 4]) {
     *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrix);
+    shift_to([matrix[3][0], matrix[3][1], matrix[3][2]]);
+}
+
+// AURA phase 2b: the grid for the shaders (`LARP_SOFT_RT_VOXELS`, `larp_shader::emit::SLOT_VOXELS`).
+// Each grid placed is written to the next of [`RING`] buffers in the upload heap and published;
+// the walks of the shadow programs march the published one. Its header's shift is the camera's
+// move since the grid's top level (the instances' space follows the camera), set each frame.
+
+/// Buffers the grids go through: one being written is two grids (at least 400 ms) behind the one
+/// the shaders read.
+const RING: usize = 3;
+const VOXEL_HEADER: usize = larp_shader::emit::VOXEL_HEADER as usize;
+const VOXEL_BYTES: usize = VOXEL_HEADER + NX * NY * NZ / 8;
+const _: () = assert!(
+    NX == larp_shader::emit::VOXELS_X as usize
+        && NY == larp_shader::emit::VOXELS_Y as usize
+        && NZ == larp_shader::emit::VOXELS_Z as usize
+        && CELL == larp_shader::emit::VOXEL_CELL
+);
+
+struct Ring {
+    /// Each buffer, its mapped bytes and its GPU address.
+    bufs: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, usize, u64)>,
+}
+// SAFETY: D3D12 resources are free-threaded; the mapped bytes stay valid as long as the buffers,
+// which are never released.
+unsafe impl Send for Ring {}
+// SAFETY: as above.
+unsafe impl Sync for Ring {}
+
+static RING_BUFS: OnceLock<Option<Ring>> = OnceLock::new();
+static PUBLISHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The camera's position (bits) at the top level of each buffer's grid; NaN: not known.
+static EYES: [[std::sync::atomic::AtomicU32; 3]; RING] =
+    [const { [const { std::sync::atomic::AtomicU32::new(0x7fc0_0000) }; 3] }; RING];
+
+/// Whether the shaders march the grid.
+pub(crate) fn voxels_on() -> bool {
+    larp_shader::soft_rt_miss() && larp_shader::soft_rt_voxels()
+}
+
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)
+}
+
+/// The march's start, step and longest distance (metres): `LARP_SOFT_RT_VOXEL_START`, `_STEP`,
+/// `_MOST`. The start passes over the cells of the surface the ray leaves.
+fn march() -> [f32; 3] {
+    static M: OnceLock<[f32; 3]> = OnceLock::new();
+    *M.get_or_init(|| {
+        let m = [
+            env_f32("LARP_SOFT_RT_VOXEL_START", 0.75),
+            env_f32("LARP_SOFT_RT_VOXEL_STEP", 0.25).max(0.05),
+            env_f32("LARP_SOFT_RT_VOXEL_MOST", 24.0).min(64.0),
+        ];
+        tracing::info!(start = m[0], step = m[1], most = m[2], "ray tracing proxies (phase 2b): the shadow programs' walks march the voxel grid (LARP_SOFT_RT_VOXELS)");
+        m
+    })
+}
+
+/// Whether the header follows the camera (`LARP_SOFT_RT_VOXEL_SHIFT=0`: not).
+fn shift_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SOFT_RT_VOXEL_SHIFT").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn ring() -> Option<&'static Ring> {
+    RING_BUFS
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let mut bufs = Vec::with_capacity(RING);
+            for _ in 0..RING {
+                let Some((buffer, bytes)) = host.upload_buffer(crate::hostmem::Pool::RayTracing, VOXEL_BYTES as u64) else {
+                    tracing::warn!("ray tracing proxies: no buffer for the voxel grid; the walks answer as without it");
+                    return None;
+                };
+                // SAFETY: a mapped upload buffer of that many bytes; no grid until one is written.
+                unsafe { std::ptr::write_bytes(bytes, 0, VOXEL_BYTES) };
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                bufs.push((buffer, bytes as usize, gpu));
+            }
+            let _ = march();
+            Some(Ring { bufs })
+        })
+        .as_ref()
+}
+
+/// The GPU address of the newest grid, for `t<SLOT_VOXELS>` (a header without a grid until there
+/// is one); `None` if the buffers could not be made.
+pub(crate) fn voxels_address() -> Option<u64> {
+    let r = ring()?;
+    Some(r.bufs[PUBLISHED.load(std::sync::atomic::Ordering::Acquire)].2)
+}
+
+fn header_word(r: &Ring, k: usize, word: usize, value: u32) {
+    let at = r.bufs[k].1 as *mut u32;
+    // SAFETY: a mapped buffer of `VOXEL_BYTES`; the header's dwords, written whole.
+    unsafe { std::ptr::write_volatile(at.add(word), value) };
+}
+
+/// The published grid's shift for a camera at `eye`.
+fn shift_to(eye: [f32; 3]) {
+    let Some(Some(r)) = RING_BUFS.get() else { return };
+    let k = PUBLISHED.load(std::sync::atomic::Ordering::Acquire);
+    let made: [f32; 3] = std::array::from_fn(|a| f32::from_bits(EYES[k][a].load(Relaxed)));
+    let shift: [f32; 3] = if shift_on() && made.iter().chain(eye.iter()).all(|v| v.is_finite()) {
+        std::array::from_fn(|a| eye[a] - made[a])
+    } else {
+        [0.0; 3]
+    };
+    // A move of more than a grid: none of it holds.
+    let far = shift.iter().any(|d| d.abs() > 24.0);
+    for a in 0..3 {
+        header_word(r, k, a, if far { 0 } else { shift[a].to_bits() });
+    }
+}
+
+/// Writes `grid`, placed for a camera at `eye`, to the next buffer and publishes it.
+fn publish(grid: &[u64], eye: Option<[f32; 3]>) {
+    let Some(Some(r)) = RING_BUFS.get() else { return };
+    let k = (PUBLISHED.load(std::sync::atomic::Ordering::Relaxed) + 1) % RING;
+    let at = r.bufs[k].1 as *mut u8;
+    // SAFETY: the grid's bytes fit after the header of a mapped buffer of `VOXEL_BYTES`.
+    unsafe { std::ptr::copy_nonoverlapping(grid.as_ptr().cast::<u8>(), at.add(VOXEL_HEADER), NX * NY * NZ / 8) };
+    let [start, step, most] = march();
+    for (word, value) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, start.to_bits()), (5, step.to_bits()), (6, most.to_bits())] {
+        header_word(r, k, word, value);
+    }
+    let eye = eye.unwrap_or([f32::NAN; 3]);
+    for a in 0..3 {
+        EYES[k][a].store(eye[a].to_bits(), Relaxed);
+    }
+    PUBLISHED.store(k, std::sync::atomic::Ordering::Release);
+    let now = *CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = now {
+        shift_to([m[3][0], m[3][1], m[3][2]]);
+    }
 }
 
 /// The grid's threads run below the title's.
@@ -199,7 +339,7 @@ fn worker(rx: Receiver<Msg>) {
     let mut dumped = 0u64;
     let mut last_dump: Option<Instant> = None;
     while let Ok(m) = rx.recv() {
-        let Msg::Top(mut instances) = m else {
+        let Msg::Top(mut instances, mut eye) = m else {
             keep(m, &mut bottoms, &mut kept);
             continue;
         };
@@ -207,8 +347,9 @@ fn worker(rx: Receiver<Msg>) {
         // first, and only the newest top level is placed.
         while let Ok(next) = rx.try_recv() {
             match next {
-                Msg::Top(newer) => {
+                Msg::Top(newer, newer_eye) => {
                     instances = newer;
+                    eye = newer_eye;
                     C[C_TOPS_PASSED].fetch_add(1, Relaxed);
                 }
                 other => keep(other, &mut bottoms, &mut kept),
@@ -228,6 +369,9 @@ fn worker(rx: Receiver<Msg>) {
         C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         C[C_OCCUPIED].store(occupied, Relaxed);
         C[C_PLACED].store(placed, Relaxed);
+        if voxels_on() {
+            publish(&grid, eye);
+        }
         if let Some(dir) = &dump
             && dumped < DUMP_MOST
             && last_dump.is_none_or(|t| t.elapsed().as_secs() >= DUMP_EVERY_S)
@@ -295,7 +439,7 @@ fn keep(m: Msg, bottoms: &mut HashMap<u64, Arc<Bottom>>, kept: &mut u64) {
                 }
             }
         }
-        Msg::Top(_) => {}
+        Msg::Top(..) => {}
     }
 }
 

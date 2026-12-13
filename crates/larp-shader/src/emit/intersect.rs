@@ -187,8 +187,25 @@ impl<'a> Lower<'a> {
         let miss = crate::soft_rt_miss();
         // A program whose walks answer a hit (`by_hash::OCCLUDED_WALKS`): a box's one child is
         // a triangle node at its own address, and that triangle is hit, so the walk ends on it.
-        let hit = miss && crate::emit::by_hash::current_lowering().occluded_walks;
-        let boxes = if hit {
+        let lowering = crate::emit::by_hash::current_lowering();
+        // AURA: a program whose walks march the host's voxel grid (`by_hash::VOXEL_WALKS`): the
+        // root box's one child is a triangle node at its own address when the ray meets an
+        // occupied cell, and that triangle is hit at the cell's distance. Without a grid the walk
+        // answers as it did (a hit for `OCCLUDED_WALKS`, a miss otherwise).
+        let voxels = miss && lowering.voxel_walks;
+        let hit = miss && lowering.occluded_walks && !voxels;
+        let fallback = if lowering.occluded_walks { 1.0f32 } else { f32::INFINITY };
+        let boxes = if voxels {
+            let t = self.voxel_march(&ray, fallback);
+            let c = self.cur;
+            let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+            let found = self.s.m.cmp(c, pred::OLT, t, infinity);
+            let not_kind = self.s.m.i32(!7u32);
+            let child = self.s.m.bin(c, Bin::And, pointer, not_kind);
+            let none = self.s.m.i32(bvh::NONE);
+            let first = self.s.m.select(c, found, child, none);
+            [first, none, none, none]
+        } else if hit {
             let not_kind = self.s.m.i32(!7u32);
             let child = self.s.m.bin(self.cur, Bin::And, pointer, not_kind);
             let none = self.s.m.i32(bvh::NONE);
@@ -201,7 +218,18 @@ impl<'a> Lower<'a> {
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = if hit {
+        let triangle = if voxels {
+            let t = self.voxel_march(&ray, fallback);
+            let c = self.cur;
+            let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+            let found = self.s.m.cmp(c, pred::OLT, t, infinity);
+            let distance = self.as_int(t);
+            let far = self.s.m.i32(bvh::MISS[0].to_bits());
+            let one = self.s.m.i32(1.0f32.to_bits());
+            let (inside, none) = (self.s.m.i32(bvh::HIT[2].to_bits()), self.s.m.i32(0));
+            let weight = self.s.m.select(c, found, inside, none);
+            [self.s.m.select(c, found, distance, far), one, weight, weight]
+        } else if hit {
             bvh::HIT.map(|f| self.s.m.i32(f.to_bits()))
         } else if miss {
             bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
@@ -233,6 +261,104 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// AURA: the ray against the host's voxel grid of the scene ([`super::SLOT_VOXELS`]): the
+    /// distance of the first occupied cell met from the header's start on, in steps of its
+    /// step, up to the ray's extent or the header's longest distance (`+inf` if none), or
+    /// `fallback` while the host has no grid. The ray's origin is moved by the header's
+    /// shift, the camera's move since the grid was made. Starts in `self.cur` and leaves
+    /// `self.cur` at the block it ends in. The step is held at 5 cm or more and the distance
+    /// at 64 m or less, so the loop ends whatever the header holds.
+    fn voxel_march(&mut self, ray: &Ray, fallback: f32) -> V {
+        use crate::emit::shader::{SLOT_VOXELS, VOXEL_CELL, VOXEL_HEADER, VOXELS_X, VOXELS_Y, VOXELS_Z};
+        let head = self.cur;
+        let (i32t, f32t, res) = (self.s.t.i32, self.s.t.f32, self.s.t.res_ret);
+        let grid = self.s.root_srv_handle(SLOT_VOXELS);
+        let (iu, align, four) = (self.s.m.undef(i32t), self.s.m.i32(4), self.s.m.i8(15));
+        let (k0, k16) = (self.s.m.i32(0), self.s.m.i32(16));
+        let first = self.s.op(head, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[grid, k0, iu, four, align]);
+        let second = self.s.op(head, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[grid, k16, iu, four, align]);
+        let shift: [V; 3] = std::array::from_fn(|a| self.s.m.extract(head, first, a as u32));
+        let made = self.s.m.extract(head, first, 3);
+        let made = self.as_int(made);
+        let valid = self.s.m.cmp(head, pred::NE, made, k0);
+        let start = self.s.m.extract(head, second, 0);
+        let step = self.s.m.extract(head, second, 1);
+        let most = self.s.m.extract(head, second, 2);
+        let (least_step, longest) = (self.s.m.f32(0.05f32.to_bits()), self.s.m.f32(64.0f32.to_bits()));
+        let step = self.binary(35, step, least_step);
+        let most = self.binary(36, most, longest);
+        let end = self.binary(36, ray.extent, most);
+        let origin: [V; 3] = std::array::from_fn(|a| self.s.m.bin(head, Bin::Add, ray.origin[a], shift[a]));
+        let ahead = self.s.m.cmp(head, pred::OLT, start, end);
+        let go = self.s.m.bin(head, Bin::And, valid, ahead);
+        let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+        let otherwise = self.s.m.f32(fallback.to_bits());
+        let without = self.s.m.select(head, valid, infinity, otherwise);
+        let (step_block, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(go, step_block, exit));
+        // One step: the cell of the point at t, its bit.
+        self.cur = step_block;
+        let c = step_block;
+        let t = self.s.m.phi(c, f32t);
+        let (scale, low, high) = (
+            self.s.m.f32((1.0f32 / VOXEL_CELL).to_bits()),
+            self.s.m.f32((-1.0e6f32).to_bits()),
+            self.s.m.f32(1.0e6f32.to_bits()),
+        );
+        let sizes = [VOXELS_X, VOXELS_Y, VOXELS_Z];
+        let mut cell = [k0; 3];
+        let mut inside = self.s.m.bool(true);
+        for a in 0..3 {
+            let p = self.s.m.bin(c, Bin::Mul, ray.direction[a], t);
+            let p = self.s.m.bin(c, Bin::Add, origin[a], p);
+            let q = self.s.m.bin(c, Bin::Mul, p, scale);
+            let q = self.binary(35, q, low);
+            let q = self.binary(36, q, high);
+            let q = self.unary(27, q);
+            let q = self.s.m.cast(c, crate::emit::bitcode::Cast::FpToSi, q, i32t);
+            let half = self.s.m.i32(sizes[a] / 2);
+            let q = self.s.m.bin(c, Bin::Add, q, half);
+            let size = self.s.m.i32(sizes[a]);
+            let within = self.s.m.cmp(c, pred::IULT, q, size);
+            inside = self.s.m.bin(c, Bin::And, inside, within);
+            cell[a] = q;
+        }
+        let (kx, ky) = (self.s.m.i32(VOXELS_X), self.s.m.i32(VOXELS_Y));
+        let index = self.s.m.bin(c, Bin::Mul, cell[2], ky);
+        let index = self.s.m.bin(c, Bin::Add, index, cell[1]);
+        let index = self.s.m.bin(c, Bin::Mul, index, kx);
+        let index = self.s.m.bin(c, Bin::Add, index, cell[0]);
+        let index = self.s.m.select(c, inside, index, k0);
+        let (k5, k31) = (self.s.m.i32(5), self.s.m.i32(31));
+        let word = self.s.m.bin(c, Bin::LShr, index, k5);
+        let k2 = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, word, k2);
+        let header = self.s.m.i32(VOXEL_HEADER);
+        let byte = self.s.m.bin(c, Bin::Add, byte, header);
+        let one_dword = self.s.m.i8(1);
+        let bits = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[grid, byte, iu, one_dword, align]);
+        let bits = self.s.m.extract(c, bits, 0);
+        let bits = self.as_int(bits);
+        let at = self.s.m.bin(c, Bin::And, index, k31);
+        let bits = self.s.m.bin(c, Bin::LShr, bits, at);
+        let k1 = self.s.m.i32(1);
+        let bit = self.s.m.bin(c, Bin::And, bits, k1);
+        let set = self.s.m.cmp(c, pred::NE, bit, k0);
+        let occupied = self.s.m.bin(c, Bin::And, set, inside);
+        let next = self.s.m.bin(c, Bin::Add, t, step);
+        let more = self.s.m.cmp(c, pred::OLT, next, end);
+        let yes = self.s.m.bool(true);
+        let free = self.s.m.bin(c, Bin::Xor, occupied, yes);
+        let again = self.s.m.bin(c, Bin::And, free, more);
+        let met = self.s.m.select(c, occupied, t, infinity);
+        self.s.m.set_phi(t, vec![(start, head), (next, c)]);
+        self.s.m.terminate(c, Term::CondBr(again, c, exit));
+        self.cur = exit;
+        let out = self.s.m.phi(exit, f32t);
+        self.s.m.set_phi(out, vec![(without, head), (met, c)]);
+        out
     }
 
     /// `count` dwords of the node from its byte `base` + `offset` (`base`
