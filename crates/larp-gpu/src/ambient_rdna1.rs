@@ -139,12 +139,14 @@ fn air() -> f32 {
 }
 
 /// Transparent surfaces' and particles' light cap as a multiple of room light
-/// (`LARP_RDNA1_AMBIENT_ALPHA`, `1.0` when unset, `0` disables).
+/// (`LARP_RDNA1_AMBIENT_ALPHA`, `1.0` when unset). Always on, at most `1.0`: without it
+/// the volume holds the sky's light indoors and smoke, steam and gunfire glow white and
+/// cyan in every room. A `0` (the v1.1.0 launcher's) or a larger value is taken as `1.0`.
 fn alpha() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| match std::env::var("LARP_RDNA1_AMBIENT_ALPHA") {
-        Ok(raw) => raw.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1.0),
-        Err(_) => 1.0,
+    *SET.get_or_init(|| {
+        let asked = std::env::var("LARP_RDNA1_AMBIENT_ALPHA").ok().and_then(|raw| raw.trim().parse::<f32>().ok());
+        asked.filter(|v| v.is_finite() && *v > 0.0).map_or(1.0, |v| v.min(1.0))
     })
 }
 
