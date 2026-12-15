@@ -460,6 +460,26 @@ fn alpha_from(set: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// The least light in a room (`LARP_AMBIENT_FLOOR`; unset: 0.03, 0: none), where the estimate
+/// goes to nothing once no lamp or window is on screen.
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| env_floor(std::env::var("LARP_AMBIENT_FLOOR").ok().as_deref()))
+}
+
+fn env_floor(set: Option<&str>) -> f32 {
+    set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.03)
+}
+
+/// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
+/// without it): the share of the outdoors' light the shade gets, the least light of a room, and
+/// what is left of the caps of the air and of particles (a room's air at its walls' light is a
+/// white veil).
+fn by_place(outdoors: Option<f32>, floor: f32) -> (f32, f32, f32, f32) {
+    let Some(out) = outdoors else { return (0.0, 0.0, 1.0, 1.0) };
+    (0.4 * out, floor * (1.0 - out), 0.25 + 0.75 * out, 0.5 + 0.5 * out)
+}
+
 /// Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`; off
 /// by default): drops acid-green and electric-cyan spikes left by unbuilt or
 /// stale screen probes on thin foliage edges while preserving neutral daylight,
@@ -490,7 +510,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -502,6 +522,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    float sky_share; float lowest;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -509,6 +530,8 @@ Texture2D<float> depth : register(t0);
 // each of the 25 places of a cell the keep reads (once > 0: x share, y valid;
 // once < 0: rgb indirect light added by raise, w valid).
 #define SHARES (2 * CELLS + 1)
+// Then the light of what was far away when something was: the outdoors' as last seen.
+#define OUTDOORS (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -565,6 +588,16 @@ void mean() {
     float3 now = sum / CELLS;
     float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    float3 distant = 0;
+    uint n = 0;
+    for (uint k = 0; k < CELLS; k++) {
+        if (cells[CELLS + 1 + k].z > 40.0 && any(cells[k].rgb > 0.0)) { distant += cells[k].rgb; n++; }
+    }
+    // Facing a wall there is none: what was seen last stays.
+    if (n >= CELLS / 50) {
+        float4 before = cells[OUTDOORS];
+        cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, distant / n, follow) : distant / n, 1.0);
+    }
 }
 #endif
 
@@ -815,6 +848,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
+    // What is off screen still lights: the sky in a street's shade, a little in a dark room.
+    found = max(found, max(cells[OUTDOORS].rgb * sky_share, lowest) * open);
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -867,13 +902,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+const WORDS: usize = 16;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+const SKY_SHARE: usize = 14;
+const LOWEST: usize = 15;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1422,7 +1459,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
+    let (sky_share, lowest, of_air, of_alpha) = by_place(crate::rtproxy::outdoors(), floor());
+    words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
+    words[SKY_SHARE] = sky_share.to_bits();
+    words[LOWEST] = lowest.to_bits();
     words[11] = once_word(once()).to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1642,6 +1682,15 @@ mod tests {
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!((names[SKY_SHARE], names[LOWEST]), ("sky_share", "lowest"), "{names:?}");
+    }
+
+    #[test]
+    fn rooms_get_the_floor_and_streets_the_sky() {
+        assert_eq!(by_place(None, 0.03), (0.0, 0.0, 1.0, 1.0));
+        assert_eq!(by_place(Some(0.0), 0.03), (0.0, 0.03, 0.25, 0.5));
+        assert_eq!(by_place(Some(1.0), 0.03), (0.4, 0.0, 1.0, 1.0));
+        assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
     }
 
     #[test]

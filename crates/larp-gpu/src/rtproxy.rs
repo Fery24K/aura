@@ -334,6 +334,35 @@ fn publish(grid: &[u64], eye: Option<[f32; 3]>) {
     }
 }
 
+/// How much of the sky the camera sees over it (bits; NaN: no grid yet), settled over about a second.
+static SKY_OPEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7fc0_0000);
+
+/// 0 in a room, 1 in a street: from the part of the directions upwards that leave the grid free.
+/// A roof lets a few through, and a street has walls.
+pub(crate) fn outdoors() -> Option<f32> {
+    let open = f32::from_bits(SKY_OPEN.load(Relaxed));
+    open.is_finite().then(|| ((open - 0.15) / 0.35).clamp(0.0, 1.0))
+}
+
+/// The part of 32 directions 30 degrees or more above the horizon that leave `grid` free from `at`.
+fn open_above(grid: &[u64], origin: [i32; 3], at: [f32; 3]) -> f32 {
+    let free = (0..32).filter(|&i| {
+        let up = 0.5 + 0.5 * (i as f32 + 0.5) / 32.0;
+        let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
+        let across = (1.0 - up * up).sqrt();
+        (3..400).map(|n| n as f32 * 0.25).find_map(|t| {
+            let p = [at[0] + cos * across * t, at[1] + sin * across * t, at[2] + up * t];
+            let q: [i32; 3] = std::array::from_fn(|k| (p[k] / CELL).floor() as i32 - origin[k]);
+            if !(0..NX as i32).contains(&q[0]) || !(0..NY as i32).contains(&q[1]) || !(0..NZ as i32).contains(&q[2]) {
+                return Some(true);
+            }
+            let i = (q[2] as usize * NY + q[1] as usize) * NX + q[0] as usize;
+            (grid[i / 64] >> (i % 64) & 1 == 1).then_some(false)
+        }) == Some(true)
+    });
+    free.count() as f32 / 32.0
+}
+
 /// The grid's threads run below the title's.
 fn lower_priority() {
     #[cfg(windows)]
@@ -384,14 +413,18 @@ fn worker(rx: Receiver<Msg>) {
         let began = Instant::now();
         // The instances' space is the camera's: the grid stands about its origin.
         let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
+        let mut at = [0.0; 3];
         let placed = if let Some(now) = eye.filter(|_| layers_on()) {
             let (placed, made) = layers.top(&mut grid, origin, &instances, now, &bottoms);
+            at = std::array::from_fn(|k| now[k] - made[k]);
             eye = Some(made);
             placed
         } else {
             grid.fill(0);
             fill(&mut grid, origin, &instances, &bottoms)
         };
+        let (open, was) = (open_above(&grid, origin, at), f32::from_bits(SKY_OPEN.load(Relaxed)));
+        SKY_OPEN.store(if was.is_finite() { was + 0.25 * (open - was) } else { open }.to_bits(), Relaxed);
         let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
         C[C_FILLS].fetch_add(1, Relaxed);
         C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1039,6 +1072,7 @@ pub(crate) fn report() {
         grids_passed = take(C_TOPS_PASSED),
         full = take(C_FULL),
         no_camera = take(C_NO_CAMERA),
+        outdoors = ?outdoors(),
         eye = ?camera.map(|m| [m[3][0], m[3][1], m[3][2]]),
         "ray tracing proxies (phase 2a): the voxel grid about the instances' origin (the camera)"
     );
@@ -1265,6 +1299,24 @@ mod tests {
             }
             println!("{speed} m a grid ({} m/s): whole {:.2} ms, in layers {:.2} ms", speed * 5.0, spent[0] / 28e-3, spent[1] / 28e-3);
         }
+    }
+
+    #[test]
+    fn a_roof_hides_the_sky() {
+        let mut grid = vec![0u64; NX * NY * NZ / 64];
+        assert_eq!(open_above(&grid, ORIGIN, [0.3, 0.3, 0.3]), 1.0);
+        // A floor under the camera changes nothing, a roof of 20 m across 2.5 m over it does.
+        let mut slab = |z: usize, half: usize| {
+            for y in NY / 2 - half..NY / 2 + half {
+                for x in NX / 2 - half..NX / 2 + half {
+                    let i = (z * NY + y) * NX + x;
+                    grid[i / 64] |= 1 << (i % 64);
+                }
+            }
+        };
+        slab(NZ / 2 - 3, 60);
+        slab(NZ / 2 + 5, 20);
+        assert_eq!(open_above(&grid, ORIGIN, [0.3, 0.3, 0.3]), 0.0);
     }
 
     #[test]
