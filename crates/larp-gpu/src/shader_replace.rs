@@ -1036,3 +1036,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod neutral_tests {
+    use super::*;
+
+    #[test]
+    fn the_neutral_primary_gather_is_a_usable_replacement() {
+        let hash = ReplacementHash::parse(PRIMARY_GATHER_HASH).unwrap();
+        let (_, file) =
+            load_bytes(PathBuf::from("embedded"), PRIMARY_GATHER_NEUTRAL_DXIL.to_vec(), hash, "compute", ShaderKind::Compute).unwrap();
+        assert!(file.views.is_empty() && !file.heap);
+    }
+}

@@ -206,8 +206,68 @@ fn wanted_now() -> u8 {
     }
     if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
         Mode::On as u8
+    } else if wanted == Mode::On as u8 && slow_frames() && !crate::dlssfg::dlss_wanted() {
+        Mode::Off as u8
     } else {
         wanted
+    }
+}
+
+/// AURA: the presents' interval, averaged (microseconds, 1/16 of each new one), and whether the
+/// frame rate is low enough that the low latency sleep is let go ([`slow_frames`]).
+static PRESENT_EMA_US: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static SLOW: AtomicBool = AtomicBool::new(false);
+
+/// Below this frame rate the sleep is let go (28 ms, about 36 a second) ...
+const SLOW_ENTER_US: u64 = 28_000;
+/// ... and taken again above this one (22 ms, about 45 a second).
+const SLOW_LEAVE_US: u64 = 22_000;
+
+/// AURA: whether the low latency mode ("on", not "boost") is let go for now because the frames
+/// are slow. With the card the bottleneck at 15-20 frames a second, the driver's sleep started
+/// each tick as late as the card could take its frame, and no frame stood ready in the queue: a
+/// tick or a submission's preparation taking 10-30 ms longer than the last was a present that
+/// much late. One session's 1215 frames over 70 ms (at a 60 ms median) had 29 ms of that sleep
+/// on average. Without it a frame waits in the queue and takes such a spike up; the latency
+/// costs one frame more, at a frame rate where the picture's evenness is what is seen.
+/// `LARP_REFLEX_SLOW=keep` keeps the mode on whatever the frame rate.
+fn slow_frames() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var("LARP_REFLEX_SLOW").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"))) {
+        return false;
+    }
+    SLOW.load(Relaxed)
+}
+
+/// Counts a present toward [`PRESENT_EMA_US`] and turns [`SLOW`] with some hysteresis.
+fn note_present() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    let last = LAST_PRESENT_US.swap(now, Relaxed);
+    if last == 0 {
+        return;
+    }
+    // A pause (loading, a menu held, the window away) says nothing of the frame rate.
+    let dt = (now - last).min(250_000);
+    let ema = match PRESENT_EMA_US.load(Relaxed) {
+        0 => dt,
+        e => e - e / 16 + dt / 16,
+    };
+    PRESENT_EMA_US.store(ema, Relaxed);
+    let slow = SLOW.load(Relaxed);
+    let now_slow = if slow { ema > SLOW_LEAVE_US } else { ema > SLOW_ENTER_US };
+    if now_slow != slow {
+        SLOW.store(now_slow, Relaxed);
+        tracing::info!(
+            ms = format_args!("{:.1}", ema as f64 / 1e3),
+            "Reflex: {}",
+            if now_slow {
+                "frames slow (under ~36 a second): the low latency sleep let go, a frame may wait in the queue"
+            } else {
+                "frames fast again (over ~45 a second): the low latency sleep taken again"
+            }
+        );
     }
 }
 
@@ -519,6 +579,7 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
+    note_present();
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);

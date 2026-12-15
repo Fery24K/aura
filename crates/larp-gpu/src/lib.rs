@@ -44,7 +44,9 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod detile_gpu;
-mod ambient_rdna1;
+mod ambient;
+mod mirror;
+mod program_text;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -112,6 +114,7 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod rtproxy;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

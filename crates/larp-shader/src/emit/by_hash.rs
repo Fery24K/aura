@@ -355,6 +355,21 @@ fn occluded_walks_of(h: u64) -> bool {
     !old && crate::soft_rt_miss() && OCCLUDED_WALKS.contains(&h)
 }
 
+/// AURA: under `LARP_SOFT_RT_VOXELS` (with `LARP_SOFT_RT_MISS`) the walks of these programs march
+/// the host's voxel grid of the scene (`intersect.rs` `voxel_march`): the sun's visibility of
+/// the irradiance cache, the distant sun shadows with their leak plugs and upsamples, the
+/// laser lights' shadows. They only ask whether something is in the way; the programs that
+/// read what a ray hit (its instance, its material: the gathers, the reflections) keep a miss,
+/// as the grid has no materials.
+const VOXEL_WALKS: &[u64] = &[
+    0xf607_780a_a8e5_02d0, // CS_IrradianceCache_ShadowTrace_WithFar
+    0xa1b2_0bc4_7e3c_9597, // CS_RTDistantShadowTrace32_Tiled
+    0x1782_9ac7_1aab_4e8d, // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+    0xe8c9_6235_8d86_2e3f, // CS_RTDistantShadowTraceLeakPlug32_Tiled
+    0xafee_a48b_bb99_13ad, // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+    0x32ed_072b_9f84_5048, // CS_LaserLightShadowRaytracing
+];
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -380,6 +395,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`OCCLUDED_WALKS`].
     pub occluded_walks: bool,
+    /// [`VOXEL_WALKS`].
+    pub voxel_walks: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -402,6 +419,7 @@ fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         occluded_walks: occluded_walks_of(h),
+        voxel_walks: crate::soft_rt_miss() && crate::soft_rt_voxels() && VOXEL_WALKS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -433,6 +451,7 @@ thread_local! {
             bounded_scalar_reads: false,
             rounded_points: false,
             occluded_walks: false,
+            voxel_walks: false,
             uint_buffer: None,
         }) };
 }
@@ -579,7 +598,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, occluded_walks, uint_buffer,
+            bounded_scalar_reads, rounded_points, occluded_walks, voxel_walks, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -609,6 +628,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if occluded_walks {
             f.u64(11);
+        }
+        if voxel_walks {
+            f.u64(12);
         }
         any = true;
     }

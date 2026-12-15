@@ -214,6 +214,24 @@ pub fn mesh_report_slot() -> u32 {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// AURA: the root SRV `t<SLOT_VOXELS>` in [`ROOT_CBV_SPACE`], the voxel grid of the scene the
+/// host makes from the title's ray-tracing structures (`larp-gpu` `rtproxy`), read by the walks
+/// answered by it (`LARP_SOFT_RT_VOXELS`, `intersect.rs` `voxel_march`). A raw buffer: dwords 0-2
+/// the shift from the rays' space to the grid's (floats), dword 3 non-zero once there is a grid,
+/// dwords 4-6 the march's start, step and longest distance (floats); from byte [`VOXEL_HEADER`]
+/// one bit a cell, cell `(z * VOXELS_Y + y) * VOXELS_X + x`, cell edge [`VOXEL_CELL`], the
+/// grid's middle at the rays' origin.
+pub const SLOT_VOXELS: u8 = 247;
+/// Bytes before the cells of [`SLOT_VOXELS`].
+pub const VOXEL_HEADER: u32 = 32;
+/// The cells of [`SLOT_VOXELS`] along x, y and z.
+pub const VOXELS_X: u32 = 128;
+/// See [`VOXELS_X`].
+pub const VOXELS_Y: u32 = 128;
+/// See [`VOXELS_X`].
+pub const VOXELS_Z: u32 = 64;
+/// A cell's edge in [`SLOT_VOXELS`], in the title's units (metres).
+pub const VOXEL_CELL: f32 = 0.5;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.

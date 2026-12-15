@@ -125,9 +125,22 @@ pub fn soft_rt_miss() -> bool {
     })
 }
 
+/// AURA: `LARP_SOFT_RT_VOXELS=1` (with [`soft_rt_miss`]): the walks of the title's shadow
+/// programs (`emit::by_hash::VOXEL_WALKS`) answer by marching the host's voxel grid of the
+/// scene (`emit::SLOT_VOXELS`) instead of a miss: a ray that meets an occupied cell hits there.
+/// Read once.
+pub fn soft_rt_voxels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT_VOXELS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 pub const SWITCHES: &[&str] = &[
     "LARP_SOFT_RT",
     "LARP_SOFT_RT_MISS",
+    "LARP_SOFT_RT_VOXELS",
     "LARP_SOFT_RT_SUN_GI",
     "LARP_CLASSIFIER_UINT",
     "LARP_F16_NATIVE",

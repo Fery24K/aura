@@ -14618,6 +14618,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::rt::proxy_report(); // AURA: the ray tracing proxies' counts (phase 1)
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
