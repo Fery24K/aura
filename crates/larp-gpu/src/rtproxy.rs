@@ -115,7 +115,7 @@ static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static C: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -138,6 +138,9 @@ const C_TOPS_PASSED: usize = 16;
 const C_STILLS: usize = 17;
 const C_ADDED: usize = 18;
 const C_MOVING: usize = 19;
+/// Instances found where the last top level had them, of those looked for.
+const C_FOUND: usize = 20;
+const C_LOOKED: usize = 21;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
@@ -475,11 +478,15 @@ fn layers_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_SOFT_RT_VOXEL_LAYERS").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// What an instance names besides its place: its turn and scale, its mask and id, its bottom level.
-type Name = ([u32; 9], u32, [u32; 2]);
+/// The bottom level an instance names. Its id is left out: the title numbers its instances anew
+/// as their order changes.
+fn name_of(d: &[u32; 16]) -> [u32; 2] {
+    [d[14], d[15]]
+}
 
-fn name_of(d: &[u32; 16]) -> Name {
-    ([d[0], d[1], d[2], d[4], d[5], d[6], d[8], d[9], d[10]], d[12], [d[14], d[15]])
+/// An instance's turn and scale.
+fn turn_of(d: &[u32; 16]) -> [f32; 9] {
+    [0, 1, 2, 4, 5, 6, 8, 9, 10].map(|i| f32::from_bits(d[i]))
 }
 
 fn place_of(d: &[u32; 16]) -> [f32; 3] {
@@ -490,9 +497,18 @@ fn near(a: [f32; 3], b: [f32; 3], most: f32) -> bool {
     (0..3).all(|k| (a[k] - b[k]).abs() <= most)
 }
 
+impl Seen {
+    /// Whether `d` may be the same instance: turned alike, shown alike.
+    fn alike(&self, d: &[u32; 16]) -> bool {
+        self.mask == d[12] >> 24 && self.turn.iter().zip(turn_of(d)).all(|(a, b)| (a - b).abs() <= 1e-3)
+    }
+}
+
 /// An instance of the last top level.
 struct Seen {
     at: [f32; 3],
+    turn: [f32; 9],
+    mask: u32,
     /// Where the still grid has it (in that grid's space) and whether it has cells there.
     kept: Option<([f32; 3], bool)>,
     found: bool,
@@ -504,11 +520,11 @@ struct Seen {
 /// instance stands still if it moved from the last top level as most of the others did.
 struct Layers {
     still: Vec<u64>,
-    /// The camera where `still` was made, when it was made.
-    made: Option<([f32; 3], Instant)>,
+    /// When `still` was made.
+    made: Option<Instant>,
     /// The instances' space of the last top level from that of `still`.
     offset: [f32; 3],
-    last: HashMap<Name, Vec<Seen>>,
+    last: HashMap<[u32; 2], Vec<Seen>>,
     last_eye: [f32; 3],
     /// Instances with cells in `still` that moved or went since.
     gone: u64,
@@ -519,31 +535,38 @@ impl Layers {
         Layers { still: vec![0u64; NX * NY * NZ / 64], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0 }
     }
 
-    /// How far the instances' space moved since the last top level: what most of the instances
-    /// named once in both say (the median), near what the camera says; the camera's if few do.
+    /// How far the instances' space moved since the last top level: the move most of the
+    /// instances agree on, near what the camera says; the camera's if few agree.
     fn moved(&self, instances: &[[u32; 16]], eye: [f32; 3]) -> [f32; 3] {
+        const BIN: f32 = 0.02;
         let by_eye: [f32; 3] = std::array::from_fn(|k| eye[k] - self.last_eye[k]);
-        let mut by: [Vec<f32>; 3] = Default::default();
+        let mut moves: Vec<[f32; 3]> = Vec::with_capacity(instances.len());
+        let mut votes: HashMap<[i32; 3], u32> = HashMap::new();
         for d in instances {
-            if let Some([one]) = self.last.get(&name_of(d)).map(Vec::as_slice) {
-                let at = place_of(d);
-                let m: [f32; 3] = std::array::from_fn(|k| one.at[k] - at[k]);
+            // Of what is named often (a fence's pieces) the pairs say little.
+            let Some(seen) = self.last.get(&name_of(d)).filter(|s| s.len() <= 8) else { continue };
+            let at = place_of(d);
+            for s in seen.iter().filter(|s| s.alike(d)) {
+                let m: [f32; 3] = std::array::from_fn(|k| s.at[k] - at[k]);
                 if near(m, by_eye, 4.0) {
-                    (0..3).for_each(|k| by[k].push(m[k]));
+                    moves.push(m);
+                    *votes.entry(m.map(|v| (v / BIN).round() as i32)).or_default() += 1;
                 }
             }
         }
-        if by[0].len() < 16 {
-            return by_eye;
+        let Some((&most, _)) = votes.iter().max_by_key(|v| (*v.1, *v.0)) else { return by_eye };
+        let most = most.map(|v| v as f32 * BIN);
+        let (mut sum, mut n) = ([0.0f64; 3], 0u32);
+        for m in moves.iter().filter(|m| near(**m, most, BIN)) {
+            (0..3).for_each(|k| sum[k] += f64::from(m[k]));
+            n += 1;
         }
-        by.map(|mut v| {
-            let half = v.len() / 2;
-            *v.select_nth_unstable_by(half, f32::total_cmp).1
-        })
+        if n < 16 { by_eye } else { sum.map(|v| (v / f64::from(n)) as f32) }
     }
 
     /// Writes to `grid` the instances of a top level whose camera is at `eye`; the instances with
-    /// cells in it and the camera's position the grid stands about.
+    /// cells in it and where the camera would be if the instances' space were still the grid's
+    /// (the instances' origin is not always the camera).
     fn top(&mut self, grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], eye: [f32; 3], bottoms: &HashMap<u64, Arc<Bottom>>) -> (u64, [f32; 3]) {
         let moved = self.moved(instances, eye);
         self.last_eye = eye;
@@ -556,7 +579,7 @@ impl Layers {
         for d in instances {
             let at = place_of(d);
             let was: [f32; 3] = std::array::from_fn(|k| at[k] + moved[k]);
-            let seen = self.last.get_mut(&name_of(d)).and_then(|s| s.iter_mut().find(|s| !s.found && near(s.at, was, SAME_PLACE)));
+            let seen = self.last.get_mut(&name_of(d)).and_then(|s| s.iter_mut().find(|s| !s.found && near(s.at, was, SAME_PLACE) && s.alike(d)));
             stands.push(match seen {
                 Some(s) => {
                     s.found = true;
@@ -572,10 +595,12 @@ impl Layers {
                 None => (false, None),
             });
         }
+        C[C_LOOKED].fetch_add(stands.len() as u64, Relaxed);
+        C[C_FOUND].fetch_add(stands.iter().filter(|s| s.0).count() as u64, Relaxed);
         self.gone += self.last.values().flatten().filter(|s| !s.found && s.kept.is_some_and(|k| k.1)).count() as u64;
         let anew = match self.made {
             None => true,
-            Some((_, when)) => {
+            Some(when) => {
                 let age = when.elapsed().as_millis();
                 offset.iter().zip(STILL_MOST).any(|(o, most)| !(o.abs() < most)) || (self.gone > 0 && age >= STILL_GONE_MS) || age >= STILL_OLD_MS
             }
@@ -583,7 +608,7 @@ impl Layers {
         if anew {
             self.still.fill(0);
             self.offset = [0.0; 3];
-            self.made = Some((eye, Instant::now()));
+            self.made = Some(Instant::now());
             self.gone = 0;
             stands.iter_mut().for_each(|s| s.1 = None);
             C[C_STILLS].fetch_add(1, Relaxed);
@@ -608,9 +633,9 @@ impl Layers {
         let placed = stands.iter().filter(|s| s.1.is_some_and(|k| k.1)).count() as u64 + count(&over, Placed::Cells);
         self.last.clear();
         for (d, (_, kept)) in instances.iter().zip(stands) {
-            self.last.entry(name_of(d)).or_default().push(Seen { at: place_of(d), kept, found: false });
+            self.last.entry(name_of(d)).or_default().push(Seen { at: place_of(d), turn: turn_of(d), mask: d[12] >> 24, kept, found: false });
         }
-        (placed, self.made.map_or(eye, |m| m.0))
+        (placed, std::array::from_fn(|k| eye[k] - offset[k]))
     }
 }
 
@@ -1006,6 +1031,7 @@ pub(crate) fn report() {
         still_grids = take(C_STILLS),
         still_added = take(C_ADDED),
         moving_placed = take(C_MOVING),
+        found_again = format_args!("{}%", take(C_FOUND) * 100 / take(C_LOOKED).max(1)),
         formats_skipped = take(C_SKIPPED_FORMAT),
         unreadable_vertices = take(C_UNREADABLE_VERTICES),
         unreadable_indices = take(C_UNREADABLE_INDICES),
@@ -1104,7 +1130,15 @@ mod tests {
             put(n, [1000.25 + (n % 20) as f32 * 3.0, 2000.25 + (n / 20) as f32 * 3.0, 0.25]);
         }
         put(999, car);
-        (instances, bottoms)
+        // The title's order, and with it the ids, changes from one top level to the next.
+        let n = instances.len();
+        let mut turned = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut d = instances[(i * 11 + (eye[0] * 13.0) as usize) % n];
+            d[12] |= i as u32;
+            turned.push(d);
+        }
+        (turned, bottoms)
     }
 
     const ORIGIN: [i32; 3] = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
@@ -1132,11 +1166,15 @@ mod tests {
             // The camera drives 1.5 m a top level along x, a car ahead of it.
             let eye = [1010.0 + 1.5 * step as f32, 2020.0, 0.0];
             let car = [eye[0] + 6.25, 2020.75, 0.25];
-            let (instances, bottoms) = scene(eye, car);
-            let before = layers.made.map(|m| m.0);
+            // The instances' origin drifts from the camera.
+            let about = [eye[0] + 0.1 * step as f32, eye[1], eye[2]];
+            let (instances, bottoms) = scene(about, car);
+            let before = layers.made;
             let (placed, made) = layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
-            stills += u32::from(before != Some(made));
+            stills += u32::from(before != layers.made);
             assert!((eye[0] - made[0]).abs() < STILL_MOST[0]);
+            // What the shaders' shift makes of the camera: the grid's own origin.
+            let made: [f32; 3] = std::array::from_fn(|k| about[k] - (eye[k] - made[k]));
             // As a grid placed whole about the same point.
             let (about, bottoms) = scene(made, car);
             whole.fill(0);
@@ -1144,7 +1182,7 @@ mod tests {
             assert_eq!(cells_about(&grid, made), cells_about(&whole, made), "step {step}");
             let ahead = [car[0], car[1], 0.0].map(|v| (v / CELL).floor() as i32);
             assert!(cells_about(&grid, made).iter().any(|c| c[0] == ahead[0] && c[1] == ahead[1]), "the car is not where it is");
-            if step >= 2 && before == Some(made) {
+            if step >= 2 && before == layers.made {
                 let kept = layers.last.values().flatten().filter(|s| s.kept.is_some()).count();
                 assert_eq!(kept, 300);
             }
@@ -1167,7 +1205,7 @@ mod tests {
         layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
         assert_eq!(layers.gone, 1);
         // A second on, the still grid is made without it.
-        layers.made = layers.made.map(|(e, t)| (e, t - std::time::Duration::from_millis(1100)));
+        layers.made = layers.made.map(|t| t - std::time::Duration::from_millis(1100));
         let (_, made) = layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
         let mut whole = vec![0u64; NX * NY * NZ / 64];
         fill(&mut whole, ORIGIN, &instances, &bottoms);
@@ -1210,7 +1248,7 @@ mod tests {
                         let mut d = [0u32; 16];
                         [d[0], d[5], d[10]] = [1.0f32.to_bits(); 3];
                         d[3] = (at[0] - x + if n < 40 { 2.0 * t as f32 } else { 0.0 }).to_bits();
-                        (d[7], d[11], d[12], d[14]) = (at[1].to_bits(), at[2].to_bits(), 0xFF << 24, 0x1000 + n as u32);
+                        (d[7], d[11], d[12], d[14]) = (at[1].to_bits(), at[2].to_bits(), 0xFF << 24 | (n as u32 * 7 + t) % 1200, 0x1000 + n as u32);
                         d
                     })
                     .collect();
