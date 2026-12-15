@@ -499,13 +499,14 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Keep normal
 // priority for audio and streaming progress, and leave dedicated E-core
-// placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host kept the camera transition smooth even on the initial cache miss.
+// placement and explicit worker overrides alone. A third of the logical
+// processors: two on a 6C/12T host left the world loading late behind the
+// player (nogueiraaaabb/aura#45), where AURA 1.0.3 had four.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
-        base.min(2)
+        base.min(parallelism.div_ceil(3).max(2))
     } else {
         base
     }
@@ -1592,8 +1593,9 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(streaming_workers(12, 12, 0), 2);
-        assert_eq!(streaming_workers(4, 8, 0), 2);
+        assert_eq!(streaming_workers(12, 12, 0), 4);
+        assert_eq!(streaming_workers(4, 8, 0), 3);
+        assert_eq!(streaming_workers(4, 6, 0), 2);
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
