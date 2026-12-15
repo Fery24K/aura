@@ -474,10 +474,12 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
 /// without it): the share of the outdoors' light the shade gets, the least light of a room, and
 /// what is left of the caps of the air and of particles (a room's air at its walls' light is a
-/// white veil).
-fn by_place(outdoors: Option<f32>, floor: f32) -> (f32, f32, f32, f32) {
-    let Some(out) = outdoors else { return (0.0, 0.0, 1.0, 1.0) };
-    (0.4 * out, floor * (1.0 - out), 0.25 + 0.75 * out, 0.5 + 0.5 * out)
+/// white veil), and the most of the title's own light as a multiple of the estimate: not above it,
+/// as the title leaves the sky's light on figures only, and one close to the eye is most of its own
+/// surroundings, so the estimate rises with it until it glows.
+fn by_place(outdoors: Option<f32>, floor: f32, most: f32) -> (f32, f32, f32, f32, f32) {
+    let Some(out) = outdoors else { return (0.0, 0.0, 1.0, 1.0, most) };
+    (0.4 * out, floor * (1.0 - out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, 1.0)
 }
 
 /// Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`; off
@@ -1458,8 +1460,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
+    let (sky_share, lowest, of_air, of_alpha, most) = by_place(crate::rtproxy::outdoors(), floor(), most);
     words[MOST] = most.to_bits();
-    let (sky_share, lowest, of_air, of_alpha) = by_place(crate::rtproxy::outdoors(), floor());
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
@@ -1685,11 +1687,30 @@ mod tests {
         assert_eq!((names[SKY_SHARE], names[LOWEST]), ("sky_share", "lowest"), "{names:?}");
     }
 
+    /// A figure (reflectance 0.6) that is half of what its own place sees, before dim walls, with
+    /// the sky's light left on it by the title: how much brighter than the walls' light it ends,
+    /// with the bound of `raise` at `most` times the estimate.
+    #[test]
+    fn a_figure_near_the_eye_does_not_light_itself_up() {
+        let settled = |most: f32| {
+            let (sky, walls, mut light) = (50.0f32, 0.1f32, 0.1f32);
+            for _ in 0..200 {
+                let found = 0.8 * (0.5 * 0.6 * light + 0.5 * walls);
+                light = sky.min(found * most).max(found);
+            }
+            light
+        };
+        let (_, _, _, _, most) = by_place(Some(0.0), 0.03, 4.0);
+        assert!(settled(4.0) > 2.0, "{}", settled(4.0));
+        assert!(settled(8.0) == 50.0);
+        assert!(settled(most) < 0.1, "{}", settled(most));
+    }
+
     #[test]
     fn rooms_get_the_floor_and_streets_the_sky() {
-        assert_eq!(by_place(None, 0.03), (0.0, 0.0, 1.0, 1.0));
-        assert_eq!(by_place(Some(0.0), 0.03), (0.0, 0.03, 0.25, 0.5));
-        assert_eq!(by_place(Some(1.0), 0.03), (0.4, 0.0, 1.0, 1.0));
+        assert_eq!(by_place(None, 0.03, 4.0), (0.0, 0.0, 1.0, 1.0, 4.0));
+        assert_eq!(by_place(Some(0.0), 0.03, 4.0), (0.0, 0.03, 0.25, 0.5, 1.0));
+        assert_eq!(by_place(Some(1.0), 0.03, 4.0), (0.4, 0.0, 1.0, 1.0, 1.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
     }
 
