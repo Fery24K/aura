@@ -156,6 +156,10 @@ fn hook(hwnd: HWND) {
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
+        // No `|` in it: Aura Launcher rewrites a caption that has one.
+        if wm::GetParent(hwnd).is_null() {
+            wm::SetWindowTextW(hwnd, w!("AURA-LAUNCHER"));
+        }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
