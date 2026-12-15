@@ -412,6 +412,36 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             "LARP_SOFT_RT: replacements that trace host structures are not used (the translation's walks run)"
         );
     }
+    #[cfg(windows)]
+    if primary_gather_neutral_enabled() {
+        let hash = ReplacementHash::parse(PRIMARY_GATHER_HASH).expect("valid PRIMARY_GATHER_HASH");
+        match load_bytes(
+            PathBuf::from("<embedded:primary_gather_neutral.dxil>"),
+            PRIMARY_GATHER_NEUTRAL_DXIL.to_vec(),
+            hash,
+            "compute",
+            ShaderKind::Compute,
+        ) {
+            Ok((key, file)) => {
+                files.insert(key, file);
+                tracing::warn!(
+                    env = "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL",
+                    hash = PRIMARY_GATHER_HASH,
+                    shader = "Primary_GatherVBuffer_WithFar",
+                    soft_rt = larp_shader::soft_rt(),
+                    soft_rt_miss = larp_shader::soft_rt_miss(),
+                    "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL: active at startup; embedded neutral stub replaces Primary_GatherVBuffer_WithFar"
+                );
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::error!(
+                    hash = PRIMARY_GATHER_HASH,
+                    "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL: failed to load embedded neutral stub: {why}"
+                );
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -530,6 +560,19 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+pub const PRIMARY_GATHER_HASH: &str = "3592426e3e9142d8";
+
+#[cfg(windows)]
+const PRIMARY_GATHER_NEUTRAL_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/primary_gather_neutral.dxil"));
+
+pub fn primary_gather_neutral_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
@@ -539,7 +582,17 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    load_bytes(path.to_owned(), bytes, hash, stage, kind)
+}
+
+fn load_bytes(
+    path: PathBuf,
+    mut bytes: Vec<u8>,
+    hash: ReplacementHash,
+    stage: &'static str,
+    kind: ShaderKind,
+) -> Result<(ReplacementKey, File), String> {
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -559,7 +612,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         bytes[4..20].copy_from_slice(&digest);
     }
     let file = File {
-        path: path.to_owned(),
+        path,
         bytes,
         digest_set,
         bindings,
