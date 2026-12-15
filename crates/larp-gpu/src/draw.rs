@@ -4918,6 +4918,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::pipeline::note_primary_gather_neutral_dispatch(p, "direct");
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -8108,6 +8109,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            crate::pipeline::note_primary_gather_neutral_dispatch(p, "indirect");
             // Missed reflection rays run only through ExecuteIndirect: capped here so glossy
             // floors indoors do not reflect full outdoor sky without RT (AURA, from Larp-Fall).
             if let Some(role @ (crate::ambient_rdna1::Role::Reflect | crate::ambient_rdna1::Role::Alpha)) =

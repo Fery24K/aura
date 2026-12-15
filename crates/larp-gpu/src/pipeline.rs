@@ -895,6 +895,33 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+pub(crate) fn note_primary_gather_neutral_dispatch(p: &host::HostPipeline, kind: &'static str) {
+    if !crate::shader_replace::primary_gather_neutral_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(stage) = p.stages.first() else {
+        return;
+    };
+    if stage.shader.hash != crate::shader_replace::PRIMARY_GATHER_HASH {
+        return;
+    }
+    if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        env = "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL",
+        hash = crate::shader_replace::PRIMARY_GATHER_HASH,
+        shader = "Primary_GatherVBuffer_WithFar",
+        kind,
+        replaced = stage.translated().replaced,
+        "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL: neutral stub dispatched in scene"
+    );
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]
