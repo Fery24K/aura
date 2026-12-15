@@ -25,4 +25,44 @@ fn main() {
         build.flag("/EHsc");
     }
     build.compile("larp_d3d12ma");
+    compile_primary_gather_neutral();
+}
+
+fn find_dxc() -> std::path::PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    let kits = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(kits)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|version| version.path().join("x64").join("dxc.exe"))
+        .filter(|exe| exe.is_file())
+        .collect();
+    found.sort();
+    found.pop().unwrap_or_else(|| "dxc".into())
+}
+
+fn compile_primary_gather_neutral() {
+    let hlsl = std::path::Path::new("src/primary_gather_neutral.hlsl");
+    println!("cargo:rerun-if-changed={}", hlsl.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let out = out_dir.join("primary_gather_neutral.dxil");
+    let dxc = find_dxc();
+    let run = std::process::Command::new(&dxc)
+        .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .arg(hlsl)
+        .arg("-Fo")
+        .arg(&out)
+        .output()
+        .unwrap_or_else(|e| panic!("dxc ({}) failed to start: {e}", dxc.display()));
+    if !run.status.success() {
+        panic!(
+            "dxc failed compiling {}:\n{}",
+            hlsl.display(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 }

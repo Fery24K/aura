@@ -4938,6 +4938,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::pipeline::note_primary_gather_neutral_dispatch(p, "direct");
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -8053,6 +8054,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            crate::pipeline::note_primary_gather_neutral_dispatch(p, "indirect");
             // The stand-in for reflections after the program that gives rays that found
             // nothing the sky (`lighting`, `crate::ambient::Role::Miss`).
             if let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha)) =
