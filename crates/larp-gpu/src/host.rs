@@ -1732,6 +1732,39 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The longest the host device's set-up waits for memory the system refused.
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `make`, asked again for up to `most` while it is refused for lack of
+/// memory. Such a refusal of a command queue at the start was seen to pass:
+/// the next start, 18 s later on the same machine, had every queue, where a
+/// run with no host device stops at the first texture the CPU reads.
+fn asked_again<T>(
+    what: &str,
+    most: std::time::Duration,
+    mut make: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let start = std::time::Instant::now();
+    let mut refused = 0u32;
+    loop {
+        match make() {
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && start.elapsed() < most => {
+                if refused == 0 {
+                    tracing::warn!(what, error = %e, "host device: refused for lack of memory, asked again");
+                }
+                refused += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250).min(most));
+            }
+            made => {
+                if refused != 0 {
+                    tracing::info!(what, refused, made = made.is_ok(), "host device: asked again");
+                }
+                return made;
+            }
+        }
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1784,7 +1817,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        asked_again("device", MEMORY_WAIT, || D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device))?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
@@ -1812,22 +1845,19 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::compute_type(),
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
-        let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let queue_of = |what, kind| {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
+            asked_again(what, MEMORY_WAIT, || device.CreateCommandQueue::<ID3D12CommandQueue>(&desc))
+        };
+        let a_fence =
+            || asked_again("fence", MEMORY_WAIT, || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE));
+        let queue = queue_of("graphics queue", D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let compute = queue_of("compute queue", crate::queues::compute_type())?;
+        let fence = a_fence()?;
+        let compute_fence = a_fence()?;
+        let copy_queue = queue_of("copy queue", D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let copy_fence = a_fence()?;
+        let tiles_fence = a_fence()?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -17285,5 +17315,34 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod asked_again_tests {
+    use super::asked_again;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+
+    #[test]
+    fn a_refusal_for_lack_of_memory_is_asked_again() {
+        let mut asks = 0;
+        let made = asked_again("test", Duration::from_secs(10), || {
+            asks += 1;
+            if asks < 3 { Err(E_OUTOFMEMORY.into()) } else { Ok(asks) }
+        });
+        assert_eq!(made.unwrap(), 3);
+    }
+
+    #[test]
+    fn it_gives_up_in_time_and_at_once_on_any_other_error() {
+        let refused = asked_again("test", Duration::from_millis(5), || Err::<(), _>(E_OUTOFMEMORY.into()));
+        assert_eq!(refused.unwrap_err().code(), E_OUTOFMEMORY);
+        let mut asks = 0;
+        let failed = asked_again("test", Duration::from_secs(10), || {
+            asks += 1;
+            Err::<(), _>(E_FAIL.into())
+        });
+        assert_eq!((failed.unwrap_err().code(), asks), (E_FAIL, 1));
     }
 }
