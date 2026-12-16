@@ -6,7 +6,7 @@
 > **(NOTE: THIS BUILD WAS TESTED AND MADE FOR MY PC: GTX 1660 6GB, 16 GB RAM, WIN10, DRIVER 621.57, XEON E5-2640 V3)**
 > **(ANY READY-MADE SETTINGS IN SETTINGS.INI WERE MADE ENTIRELY FOR MY CONFIGURATION)**
 
-> **Placas / Cards:** NVIDIA GTX 16 / RTX: [AURA v1.1.1](https://github.com/nogueiraaaabb/aura/releases/tag/v1.1.1) · AMD RX 6000+: [AURA AMD v1.1.1](https://github.com/nogueiraaaabb/aura/releases/tag/v1.1.1-amd)
+> **Placas / Cards:** NVIDIA GTX 16 / RTX: [AURA v1.1.2](https://github.com/nogueiraaaabb/aura/releases/tag/v1.1.2) · AMD RX 6000+: [AURA AMD v1.1.2](https://github.com/nogueiraaaabb/aura/releases/tag/v1.1.2-amd)
 >
 > **Sem suporte / Not supported:** RX 580 / RX 570, GTX 10xx, processadores sem AVX2 / CPUs without AVX2.
 >
