@@ -264,7 +264,10 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // The replacement shaders have the slots of `PORTABLE_VIEWS` built in: with the larger heap
+        // an AMD card reads other slots there. `LARP_UNCAPPED_VIEWS=1`: the larger heap.
+        let uncapped = std::env::var("LARP_UNCAPPED_VIEWS").is_ok_and(|v| v.trim() == "1");
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS

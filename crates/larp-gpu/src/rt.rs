@@ -2886,7 +2886,7 @@ fn proxy_note(count: u64, descs: u64, stride: u64, rehydrate: bool) {
 /// Phase 2a ([`crate::rtproxy`]): the structure at `dest` (inputs at `inputs`) as the title
 /// describes it, for the voxel grid's thread: a bottom level's geometries (title addresses, the
 /// transforms read now), or a top level's instance array copied now (at most every
-/// [`crate::rtproxy::TOP_EVERY_MS`]).
+/// [`crate::rtproxy::top_every_ms`]).
 fn proxy_send(dest: u64, inputs: u64) {
     let Ok(h) = header(inputs) else { return };
     if h.count == 0 {
@@ -2897,7 +2897,7 @@ fn proxy_send(dest: u64, inputs: u64) {
         static START: OnceLock<std::time::Instant> = OnceLock::new();
         let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
         let last = LAST_MS.load(Ordering::Relaxed);
-        if last != 0 && now - last < crate::rtproxy::TOP_EVERY_MS {
+        if last != 0 && now - last < crate::rtproxy::top_every_ms() {
             return;
         }
         LAST_MS.store(now, Ordering::Relaxed);

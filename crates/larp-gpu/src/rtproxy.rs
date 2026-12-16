@@ -6,10 +6,10 @@
 //! title memory, the console's packed indices and quantised positions decoded as the host build
 //! decodes them) and kept as its triangles, quantised to 16 bits in its bounds. A compacting copy
 //! ([`copied`]) names the same triangles at its destination: the instances name the compacted
-//! structures. Each top level (at most every [`TOP_EVERY_MS`]) places the triangles of its
+//! structures. Each top level (at most every [`top_every_ms`]) places the triangles of its
 //! instances that meet a grid of [`NX`] x [`NY`] x [`NZ`] cells about the origin of the
 //! instances' space, which is the camera's (the title places its instances relative to it). Everything is done by threads of ours
-//! below normal priority (one that keeps the bottom levels, [`THREADS`] that place a grid), from copies taken at the title's calls: the title's threads only copy
+//! below normal priority (one that keeps the bottom levels, [`threads`] that place a grid), from copies taken at the title's calls: the title's threads only copy
 //! the descriptions (a few hundred bytes a structure, the instance array at most five times a
 //! second). Nothing is recorded on the GPU yet and nothing the title sees changes: the grid is
 //! counted in the log and, with `LARP_RT_PROXY_DUMP=<folder>`, written there every
@@ -27,8 +27,29 @@ pub(crate) const CELL: f32 = 0.5;
 const NX: usize = 128;
 const NY: usize = 128;
 const NZ: usize = 64;
-/// Top levels are placed at most this often.
-pub(crate) const TOP_EVERY_MS: u64 = 200;
+/// How often at most top levels are placed (ms), and by how many threads: less on a processor of
+/// up to 12 threads, where the title needs them. The header's shift follows the camera between grids.
+const PACE: (u64, usize) = (200, 2);
+const PACE_SMALL: (u64, usize) = (500, 1);
+
+fn pace_of(processors: usize) -> (u64, usize) {
+    if processors > 12 { PACE } else { PACE_SMALL }
+}
+
+fn pace() -> (u64, usize) {
+    static P: OnceLock<(u64, usize)> = OnceLock::new();
+    *P.get_or_init(|| pace_of(std::thread::available_parallelism().map_or(1, |n| n.get())))
+}
+
+pub(crate) fn top_every_ms() -> u64 {
+    pace().0
+}
+
+/// Threads that place a top level's instances.
+fn threads() -> usize {
+    pace().1
+}
+
 const DUMP_EVERY_S: u64 = 20;
 const DUMP_MOST: u64 = 30;
 /// The triangles kept over all bottom levels, at most (18 bytes each).
@@ -38,9 +59,7 @@ const MOST_IN_ONE: usize = 1 << 20;
 /// Triangles in a run with bounds of its own ([`Bottom::runs`]): a large piece (terrain, a
 /// building) that only partly meets the grid is placed by its runs that do.
 const RUN: usize = 64;
-/// Threads that place a top level's instances.
-const THREADS: usize = 2;
-/// Instances placed on the one thread, without [`THREADS`].
+/// Instances placed on the one thread, without [`threads`].
 const FEW: usize = 48;
 /// The grid of what stands still is made anew when the camera is this far (metres) from where it
 /// was made across (the marches reach 24 m, the grid 32) and up (it reaches 16), ...
@@ -693,21 +712,22 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
     count(Placed::Cells)
 }
 
-/// Adds to `grid` the instances, moved by `offset`; what came of each. [`THREADS`] threads take
-/// every [`THREADS`]th instance each, in grids of their own that are joined after.
+/// Adds to `grid` the instances, moved by `offset`; what came of each. [`threads`] threads take
+/// every so manyth instance each, in grids of their own that are joined after.
 fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> Vec<Placed> {
     if instances.len() <= FEW {
         return instances.iter().map(|d| place(grid, origin, offset, d, bottoms)).collect();
     }
     let mut out = vec![Placed::Nothing; instances.len()];
+    let of = threads();
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS)
+        let threads: Vec<_> = (0..of)
             .map(|t| {
                 scope.spawn(move || {
                     lower_priority();
                     let mut own = vec![0u64; NX * NY * NZ / 64];
                     let placed: Vec<Placed> =
-                        instances.iter().skip(t).step_by(THREADS).map(|d| place(&mut own, origin, offset, d, bottoms)).collect();
+                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, d, bottoms)).collect();
                     (own, placed)
                 })
             })
@@ -718,7 +738,7 @@ fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[
                 *w |= o;
             }
             for (i, p) in placed.into_iter().enumerate() {
-                out[t + i * THREADS] = p;
+                out[t + i * of] = p;
             }
         }
     });
@@ -1299,6 +1319,11 @@ mod tests {
             }
             println!("{speed} m a grid ({} m/s): whole {:.2} ms, in layers {:.2} ms", speed * 5.0, spent[0] / 28e-3, spent[1] / 28e-3);
         }
+    }
+
+    #[test]
+    fn small_processors_place_fewer_grids() {
+        assert_eq!((pace_of(8), pace_of(12), pace_of(16)), (PACE_SMALL, PACE_SMALL, PACE));
     }
 
     #[test]

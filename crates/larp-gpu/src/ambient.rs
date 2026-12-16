@@ -477,9 +477,22 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// white veil), and the most of the title's own light as a multiple of the estimate: not above it,
 /// as the title leaves the sky's light on figures only, and one close to the eye is most of its own
 /// surroundings, so the estimate rises with it until it glows.
-fn by_place(outdoors: Option<f32>, floor: f32, most: f32) -> (f32, f32, f32, f32, f32) {
-    let Some(out) = outdoors else { return (0.0, 0.0, 1.0, 1.0, most) };
-    (0.4 * out, floor * (1.0 - out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, 1.0)
+/// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and under
+/// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
+fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
+    let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
+    (sky * out, floor * (1.0 - 0.5 * out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, 1.0)
+}
+
+/// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
+/// Under an open sky the light of the sky alone is about what sunlit ground sends back.
+fn sky() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| env_sky(std::env::var("LARP_AMBIENT_SKY").ok().as_deref()))
+}
+
+fn env_sky(set: Option<&str>) -> f32 {
+    set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.8).min(2.0)
 }
 
 /// Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`; off
@@ -1460,7 +1473,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    let (sky_share, lowest, of_air, of_alpha, most) = by_place(crate::rtproxy::outdoors(), floor(), most);
+    let (sky_share, lowest, of_air, of_alpha, most) =
+        by_place(crate::rtproxy::outdoors(), floor(), sky(), most, larp_shader::soft_rt());
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
@@ -1700,7 +1714,7 @@ mod tests {
             }
             light
         };
-        let (_, _, _, _, most) = by_place(Some(0.0), 0.03, 4.0);
+        let (_, _, _, _, most) = by_place(Some(0.0), 0.03, 0.8, 4.0, true);
         assert!(settled(4.0) > 2.0, "{}", settled(4.0));
         assert!(settled(8.0) == 50.0);
         assert!(settled(most) < 0.1, "{}", settled(most));
@@ -1708,9 +1722,12 @@ mod tests {
 
     #[test]
     fn rooms_get_the_floor_and_streets_the_sky() {
-        assert_eq!(by_place(None, 0.03, 4.0), (0.0, 0.0, 1.0, 1.0, 4.0));
-        assert_eq!(by_place(Some(0.0), 0.03, 4.0), (0.0, 0.03, 0.25, 0.5, 1.0));
-        assert_eq!(by_place(Some(1.0), 0.03, 4.0), (0.4, 0.0, 1.0, 1.0, 1.0));
+        assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
+        assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
+        // No sky's light in a room: a roof keeps it out.
+        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.25, 0.5, 1.0));
+        assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true), (0.8, 0.015, 1.0, 1.0, 1.0));
+        assert_eq!((env_sky(None), env_sky(Some("0.5")), env_sky(Some("nan")), env_sky(Some("9"))), (0.8, 0.5, 0.8, 2.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
     }
 
