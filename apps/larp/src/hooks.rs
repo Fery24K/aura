@@ -1267,6 +1267,46 @@ thread_local! {
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Where the title keeps the address of the first buffer of the frame heap
+/// its constants come from; 0 in there until the title has laid the frame
+/// heaps out.
+static FRAME_HEAP_BUFFER: AtomicUsize = AtomicUsize::new(0);
+/// The longest a bind waits for the frame heaps.
+const FRAME_HEAPS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until `laid` holds, `most` at the longest; whether it does.
+fn wait_until(laid: impl Fn() -> bool, most: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !laid() {
+        if start.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+/// Holds a thread that binds a global block before the title has laid its
+/// frame heaps out. The loading picture is drawn on the render thread while
+/// another thread still sets the title up, with nothing of the title's
+/// between them: the bind takes its constants from a frame heap, and the
+/// title stops itself (a breakpoint) when the heap has no room, as one with
+/// no size has none. The set-up does not wait for the render thread; the
+/// bound is for a build where it would.
+fn frame_heaps_laid() {
+    let buffer = FRAME_HEAP_BUFFER.load(Ordering::Relaxed);
+    // SAFETY: an aligned global of the title's image, eight bytes; an
+    // acquire load, so that the heap's size and cursors, stored before it,
+    // are seen with it.
+    let laid = || unsafe { (*(buffer as *const AtomicUsize)).load(Ordering::Acquire) } != 0;
+    if buffer == 0 || laid() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let laid = wait_until(laid, FRAME_HEAPS_WAIT);
+    tracing::info!(laid, ms = start.elapsed().as_millis() as u64, "global tables: a bind waited for the title's frame heaps");
+}
+
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
 /// one thread at a time in it while the block's byte says its table is not
@@ -1294,6 +1334,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    frame_heaps_laid();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1336,10 +1377,14 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 /// from it meanwhile. Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
-    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(tables) = hooks.and_then(|h| h.global_tables) else {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
+    if let Some(f) = hooks.and_then(|h| h.heap_events).map(|e| e.frame_heaps) {
+        FRAME_HEAP_BUFFER.store(base + f.buffers + f.buffer_stride * f.written_back[0], Ordering::Relaxed);
+    }
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [
@@ -3025,5 +3070,36 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_bind_waits_for_the_frame_heaps_and_not_for_ever() {
+        let heap = AtomicUsize::new(0);
+        let laid = || heap.load(Ordering::Acquire) != 0;
+        assert!(!wait_until(laid, Duration::from_millis(5)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                heap.store(1, Ordering::Release);
+            });
+            assert!(wait_until(laid, Duration::from_secs(10)));
+        });
+    }
+
+    #[test]
+    fn binds_go_through_once_the_frame_heaps_are_laid_out() {
+        frame_heaps_laid(); // no table for the build: nothing to wait for
+        let buffer = AtomicUsize::new(0x1000);
+        FRAME_HEAP_BUFFER.store(std::ptr::from_ref(&buffer) as usize, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        frame_heaps_laid();
+        FRAME_HEAP_BUFFER.store(0, Ordering::Relaxed);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
