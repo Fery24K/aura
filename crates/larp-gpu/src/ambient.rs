@@ -326,12 +326,12 @@ fn follow() -> f32 {
     last.map_or(0.04, |t| follow_of(now.duration_since(t).as_secs_f32()))
 }
 
-/// AURA: `LARP_AMBIENT_EDGE=<strength>` (unset: 1; `0`: off): how sharply a texel's light leaves
-/// out the points at other depths (the `EDGE` of [`SOURCE`]).
+/// AURA: `LARP_AMBIENT_EDGE=<strength>` (unset: 4; `0`: off): how sharply a texel's light leaves
+/// out the points of other surfaces (the `EDGE` of [`SOURCE`]).
 fn edge() -> f32 {
     static EDGE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *EDGE.get_or_init(|| {
-        let v = std::env::var("LARP_AMBIENT_EDGE").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        let v = std::env::var("LARP_AMBIENT_EDGE").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(4.0);
         if v.is_finite() && v > 0.0 { v.min(10.0) } else { 0.0 }
     })
 }
@@ -521,7 +521,7 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
 fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
     let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
-    (sky * out, floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
+    (sky * out * out, floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
 }
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
@@ -598,7 +598,7 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define HOLD 0.0
 #endif
 // AURA (`LARP_AMBIENT_EDGE`, [`edge`]): of the four points a texel takes its light between,
-// those farther than 1 / (2 EDGE) of its depth from it count for nearly nothing (0: as Darner
+// those farther than 1 / (2 EDGE) of its depth from its plane count for nothing (0: as Darner
 // had it). At a window's edge the dithered pick took the outdoors' point behind the glass for
 // some texels and not their neighbours: white grains along every pane by day.
 #ifndef EDGE
@@ -632,7 +632,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // before clamping bright samples (exact at albedo == -once; darker
         // surfaces lose some direct light/emission, paler ones keep partial
         // feedback).
-        if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.0);
+        // AURA: three tenths stay: asphalt sends back a tenth, so nothing was left of it,
+        // and the place grew darker with each pass.
+        if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.3 * c);
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once=1`).
@@ -720,10 +722,11 @@ RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is). With AIR_ROOM
-// ([`air_room_asked`]) the near air is held to a third of the lesser of the
-// room's light and the surface's in that direction, so a room mean raised by a
-// menu, a lamp or the outdoors before cannot fill a dark interior with a milky
-// veil (old GitHub #1395).
+// ([`air_room_asked`]) it is held as what it is: each slice has all that the air
+// up to it scatters, added to the picture as it stands, so it starts from nothing
+// at the eye and grows with the square of the distance to the light seen there.
+// (This volume is for glass, particles and what the half-size images of the air miss;
+// the picture's own haze is held in CS_ApplyCombinedDeferred, larp-shader's `by_hash`.)
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -740,10 +743,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     }
     float far = float(at.z) / float(d);
 #ifdef AIR_ROOM
-    float seen_luma = max(dot(seen_there, LUMA), 0.0);
-    float room_luma = min(max(dot(room.rgb, LUMA), 0.0), seen_luma);
     // The far end keeps the light of what is seen there: the street's haze through a garage's door.
-    float cap = lerp(air * 0.35 * room_luma, seen_luma * lerp(air, 1.0, far * far), far);
+    float cap = far * far * max(dot(seen_there, LUMA), 0.0) * lerp(air, 1.0, far * far);
 #else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
@@ -964,15 +965,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
-    float4 sr = 0, sg = 0, sb = 0;
-    float sum = 0;
+    // With none of its own surface among the four, the place's mean: beside a figure the ground
+    // took the figure's points, and the figure the ground's.
+    float sum = EDGE > 0.0 ? 1e-3 : 0.0;
+    float4 sr = float4(0, 0, 0, cells[CELLS].r) * sum, sg = float4(0, 0, 0, cells[CELLS].g) * sum, sb = float4(0, 0, 0, cells[CELLS].b) * sum;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float3 there = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size);
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float rel = abs(z - c.z) / c.z;
+        // From the texel's plane, not in depth: a road seen flat is one surface, however far apart.
+        float rel = (EDGE > 0.0 ? abs(dot(there - c, n)) : abs(there.z - c.z)) / c.z;
         float w = (b.x * b.y + 1e-3) / (0.02 + rel);
-        if (EDGE > 0.0) w *= saturate(1.0 - 2.0 * EDGE * rel) + 1e-4;
+        if (EDGE > 0.0) w *= saturate(1.0 - 2.0 * EDGE * rel);
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -1050,15 +1054,10 @@ const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
-/// `LARP_AMBIENT_AIR_ROOM=0` turns it off (read once, when the passes are made): the air
-/// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
-/// camera to the lesser of the room's light and the light of the surface seen in that direction,
-/// instead of the room's light alone. Without it, in a dark interior whose room mean is raised by a
-/// menu's white text, a lamp or the outdoors of the last seconds, the near air may glow up to that
-/// mean: a milky green veil over garages, bedrooms at night and the wardrobe and mod-shop menus with
-/// ray tracing off (old GitHub issue #1395). Towards a bright window the cap still rises with the
-/// distance to the window's light, so daylight haze and sunbeams outdoors stay. Port of
-/// a contributor's fork, where it was unconditional.
+/// `LARP_AMBIENT_AIR_ROOM=0` turns it off (read once, when the passes are made): the air pass
+/// (`clear_air`) holds the haze from nothing at the eye to the light of the surface seen at the
+/// far end, instead of from the room's mean: in a dark interior whose mean a menu's white text, a
+/// lamp or the outdoors of the last seconds raised, that was a milky veil (old GitHub issue #1395).
 /// A switch on when its variable is `1` (spaces around it ignored).
 fn switch_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
@@ -1725,34 +1724,17 @@ mod tests {
         }
     }
 
-    /// In dark interiors or menus, the near air cap must not exceed the local
-    /// surface light seen in that direction, avoiding milky haze (#1395): the
-    /// sum `clear_air` makes with AIR_ROOM, on numbers. (A contributor's test.)
+    /// The sum `clear_air` makes with AIR_ROOM, on numbers: no haze at the eye, little before a
+    /// wall near by, all of it at the far end (old #1395: a milky veil in dark rooms).
     #[test]
     fn clear_air_cap_bounds_dark_interiors() {
-        let luma = [0.2126f32, 0.7152, 0.0722];
-        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
-
-        // A screen mean raised by a white menu or a distant lamp, the camera
-        // on a dark interior wall.
-        let cells_luma = dot_luma([0.8, 0.8, 0.8]);
-        let seen_luma = dot_luma([0.01, 0.01, 0.01]);
-        let room = cells_luma.min(seen_luma);
-        let cap = |air: f32, room: f32, seen: f32, far: f32| {
-            let (near, end) = (air * 0.35 * room, seen * (air + (1.0 - air) * far * far));
-            near + (end - near) * far
-        };
-
-        // Near slices (far = 0): bounded by the wall, not the menu.
-        assert!(cap(1.0, room, seen_luma, 0.0) < 0.01);
-        assert!((cap(1.0, room, seen_luma, 1.0) - seen_luma).abs() < 1e-6);
-
-        // A dark room, looking towards a bright window: under a roof (air = 0) none near, and
-        // what is outside keeps its haze.
-        let (r_luma, w_luma) = (dot_luma([0.03; 3]), dot_luma([2.0; 3]));
-        assert_eq!(cap(0.0, r_luma, w_luma, 0.0), 0.0);
-        assert!(cap(0.0, r_luma, w_luma, 0.3) < 0.03 * w_luma);
-        assert!((cap(0.0, r_luma, w_luma, 1.0) - w_luma).abs() < 1e-6);
+        let cap = |air: f32, seen: f32, far: f32| far * far * seen * (air + (1.0 - air) * far * far);
+        for air in [0.0, 1.0] {
+            assert_eq!(cap(air, 2.0, 0.0), 0.0);
+            assert!((cap(air, 2.0, 1.0) - 2.0).abs() < 1e-6);
+        }
+        assert!(cap(1.0, 1.0, 0.3) < 0.1);
+        assert!(cap(0.0, 1.0, 0.3) < 0.01);
     }
 
     #[test]

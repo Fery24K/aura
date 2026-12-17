@@ -41,8 +41,16 @@ fn pace() -> (u64, usize) {
     *P.get_or_init(|| pace_of(std::thread::available_parallelism().map_or(1, |n| n.get())))
 }
 
+/// The pace, or four times what the last grid took: in a crowded street one took 150 ms and up to
+/// 600, and the grids alone kept the better part of two cores from the title.
 pub(crate) fn top_every_ms() -> u64 {
-    pace().0
+    spaced(pace().0, LAST_GRID_MS.load(Relaxed))
+}
+
+static LAST_GRID_MS: AtomicU64 = AtomicU64::new(0);
+
+fn spaced(least: u64, took: u64) -> u64 {
+    least.max((4 * took).min(1500))
 }
 
 /// Threads that place a top level's instances.
@@ -373,10 +381,10 @@ pub(crate) fn outdoors() -> Option<f32> {
     Some(((open - 0.15) / 0.35).clamp(0.0, 1.0))
 }
 
-/// `was` after `dt` seconds towards `open`, two thirds of the way in 1.2 s: from a street into a
-/// tunnel the light goes within three seconds of the roof (at 2 s its blue stayed on in garages).
+/// `was` after `dt` seconds towards `open`, two thirds of the way in 1.2 s, and in 0.8 under a
+/// roof: the street's light stayed on in garages and shops, which began washed out.
 fn settle(was: f32, open: f32, dt: f32) -> f32 {
-    open + (was - open) * (-dt / 1.2).exp()
+    open + (was - open) * (-dt / if open < was { 0.8 } else { 1.2 }).exp()
 }
 
 /// The part of 32 directions 30 degrees or more above the horizon that leave `grid` free from `at`.
@@ -461,7 +469,9 @@ fn worker(rx: Receiver<Msg>) {
         SKY_OPEN.store(open_above(&grid, origin, at).to_bits(), Relaxed);
         let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
         C[C_FILLS].fetch_add(1, Relaxed);
-        C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let took = began.elapsed();
+        C[C_FILL_US].fetch_add(took.as_micros() as u64, Relaxed);
+        LAST_GRID_MS.store(took.as_millis() as u64, Relaxed);
         C[C_OCCUPIED].store(occupied, Relaxed);
         C[C_PLACED].store(placed, Relaxed);
         if voxels_on() {
@@ -1339,6 +1349,7 @@ mod tests {
     #[test]
     fn small_processors_place_fewer_grids() {
         assert_eq!((pace_of(8), pace_of(12), pace_of(16)), (PACE_SMALL, PACE_SMALL, PACE));
+        assert_eq!((spaced(200, 20), spaced(200, 150), spaced(200, 600)), (200, 600, 1500));
     }
 
     /// Half a second under a sign leaves a street a street; the same light at any rate of calls.
