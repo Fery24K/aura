@@ -353,14 +353,30 @@ fn publish(grid: &[u64], eye: Option<[f32; 3]>) {
     }
 }
 
-/// How much of the sky the camera sees over it (bits; NaN: no grid yet), settled over about a second.
+/// How much of the sky the camera sees over it in the newest grid (bits; NaN: no grid yet).
 static SKY_OPEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7fc0_0000);
 
 /// 0 in a room, 1 in a street: from the part of the directions upwards that leave the grid free.
 /// A roof lets a few through, and a street has walls.
+/// Settled in time ([`settle`]), so a sign passed under, or a camera that crouches or looks down at a
+/// doorway, does not switch the place's light.
 pub(crate) fn outdoors() -> Option<f32> {
+    static SETTLED: std::sync::Mutex<Option<(f32, Instant)>> = std::sync::Mutex::new(None);
     let open = f32::from_bits(SKY_OPEN.load(Relaxed));
-    open.is_finite().then(|| ((open - 0.15) / 0.35).clamp(0.0, 1.0))
+    if !open.is_finite() {
+        return None;
+    }
+    let now = Instant::now();
+    let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+    let open = settled.map_or(open, |(was, t)| settle(was, open, now.duration_since(t).as_secs_f32()));
+    *settled = Some((open, now));
+    Some(((open - 0.15) / 0.35).clamp(0.0, 1.0))
+}
+
+/// `was` after `dt` seconds towards `open`, two thirds of the way in two seconds: from a street into
+/// a tunnel the light goes between 1.5 and 5 s after the roof.
+fn settle(was: f32, open: f32, dt: f32) -> f32 {
+    open + (was - open) * (-dt / 2.0).exp()
 }
 
 /// The part of 32 directions 30 degrees or more above the horizon that leave `grid` free from `at`.
@@ -442,8 +458,7 @@ fn worker(rx: Receiver<Msg>) {
             grid.fill(0);
             fill(&mut grid, origin, &instances, &bottoms)
         };
-        let (open, was) = (open_above(&grid, origin, at), f32::from_bits(SKY_OPEN.load(Relaxed)));
-        SKY_OPEN.store(if was.is_finite() { was + 0.25 * (open - was) } else { open }.to_bits(), Relaxed);
+        SKY_OPEN.store(open_above(&grid, origin, at).to_bits(), Relaxed);
         let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
         C[C_FILLS].fetch_add(1, Relaxed);
         C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1324,6 +1339,15 @@ mod tests {
     #[test]
     fn small_processors_place_fewer_grids() {
         assert_eq!((pace_of(8), pace_of(12), pace_of(16)), (PACE_SMALL, PACE_SMALL, PACE));
+    }
+
+    /// A second under a sign leaves a street a street; the same light at any rate of calls.
+    #[test]
+    fn the_place_changes_slowly() {
+        let under = |calls: usize, s: f32| (0..calls).fold(1.0, |v, _| settle(v, 0.0, s / calls as f32));
+        assert!(under(1, 1.0) > 0.5);
+        assert!(under(1, 4.0) < 0.15);
+        assert!((under(1, 1.0) - under(60, 1.0)).abs() < 1e-4);
     }
 
     #[test]

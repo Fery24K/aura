@@ -289,22 +289,40 @@ fn band_now() -> Option<Band> {
     rt_band()
 }
 
+/// [`hold`] when `LARP_AMBIENT_HOLD` is unset. Half: what is on screen alone made looking down, or crouching before a counter, darken the place.
+const DEFAULT_HOLD: f32 = 0.5;
+
 /// The multiples of the estimate the title's leftover light is kept
 /// between ([`bounds_of`]).
-/// `LARP_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off): how much of a
+/// `LARP_AMBIENT_HOLD=<share>` (0 to 0.9; unset: [`DEFAULT_HOLD`], 0: off): how much of a
 /// point's light comes from the room's slow mean instead of what is on screen
 /// now (0.2 without it), with the mean falling four times slower than it
 /// rises. For rooms that go dark when their lamp leaves the view (#305).
 fn hold() -> f32 {
     static HOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| {
-        let share = std::env::var("LARP_AMBIENT_HOLD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        let set = std::env::var("LARP_AMBIENT_HOLD").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let share = set.unwrap_or(DEFAULT_HOLD);
         let share = if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 };
         if share > 0.0 {
             tracing::info!(share, "the stand-in holds the room's light (LARP_AMBIENT_HOLD)");
         }
         share
     })
+}
+
+/// The slow mean's step for a frame `dt` seconds after the last: 0.04 at 30 frames a second, and the
+/// same light after the same time at any rate (at 15 a room took twice as long to settle).
+fn follow_of(dt: f32) -> f32 {
+    1.0 - 0.96f32.powf(dt.clamp(0.0, 0.25) * 30.0)
+}
+
+/// [`follow_of`] since the last call, one a frame (the keep's).
+fn follow() -> f32 {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    last.map_or(0.04, |t| follow_of(now.duration_since(t).as_secs_f32()))
 }
 
 fn bounds() -> (f32, f32) {
@@ -368,6 +386,7 @@ fn specular() -> Option<Specular> {
 ///   the keep counts each place's light by that share. Where the title's own
 ///   diffuse resolve left zero indoors (rays off), `was / now` is zero even on
 ///   directly lit walls and lamps, so their direct bounce is dropped too.
+/// Unset: `subtract:0.4`, and by how far the camera is indoors only ([`once_by_place`]).
 /// - `subtract` (default reflectance `0.65`) or `subtract:<0..1>`: the raise
 ///   notes the indirect light it actually added (`max(now - was, 0)`), and the
 ///   keep subtracts `reflectance * added` from the raw radiance sample (clamped
@@ -410,6 +429,15 @@ fn parse_once(set: &str) -> OnceMode {
     OnceMode::Off
 }
 
+/// When `LARP_AMBIENT_ONCE` is unset: enough for a pale shop not to blow out (1.5 times one bounce
+/// at walls of 0.8, not 2.8), without darkening what is darker than most walls.
+const DEFAULT_ONCE: &str = "subtract:0.4";
+
+/// The subtracted share by how far `outdoors` the camera is: streets keep their light as it was.
+fn once_by_place(word: f32, outdoors: Option<f32>) -> f32 {
+    if word < 0.0 { word * (1.0 - outdoors.unwrap_or(0.0)) } else { word }
+}
+
 fn once_word(mode: OnceMode) -> f32 {
     match mode {
         OnceMode::Off => 0.0,
@@ -422,7 +450,7 @@ fn once_word(mode: OnceMode) -> f32 {
 fn once() -> OnceMode {
     static MODE: OnceLock<OnceMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_once(&std::env::var("LARP_AMBIENT_ONCE").unwrap_or_default());
+        let mode = parse_once(&std::env::var("LARP_AMBIENT_ONCE").unwrap_or_else(|_| DEFAULT_ONCE.to_owned()));
         if let OnceMode::Subtract(reflectance) = mode {
             tracing::info!(reflectance, "the stand-in subtracts its own added bounce (LARP_AMBIENT_ONCE=subtract)");
         }
@@ -474,14 +502,15 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
 /// without it): the share of the outdoors' light the shade gets, the least light of a room, and
 /// what is left of the caps of the air and of particles (a room's air at its walls' light is a
-/// white veil), and the most of the title's own light as a multiple of the estimate: not above it,
-/// as the title leaves the sky's light on figures only, and one close to the eye is most of its own
-/// surroundings, so the estimate rises with it until it glows.
+/// white veil), and the most of the title's own light as a multiple of the estimate: not above it
+/// in a street and none of it under a roof, as the title leaves the sky's light on figures only.
+/// One as bright as the estimate still added its colour (`raise` keeps the larger of each channel),
+/// and one close to the eye is much of its own surroundings: it glowed orange in tunnels.
 /// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and under
 /// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
 fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
     let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
-    (sky * out, floor * (1.0 - 0.5 * out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, 1.0)
+    (sky * out, floor * (1.0 - 0.5 * out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, out)
 }
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
@@ -634,7 +663,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
     if (cells[CELLS].a == 0.0) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    // A metre: nearer, a figure before the eye was half of its own surroundings and lit itself.
+    float r2 = 1.0 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
@@ -777,7 +807,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
         uint at0 = (q.y * PX + q.x) * 3;
         float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        found = lerp(seen_there, found, 0.2);
+        found = lerp(seen_there, found, MEAN_SHARE);
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
@@ -786,6 +816,30 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
+#ifdef SPREAD
+RWTexture2D<float3> reflected : register(u0);
+// The water's image of half the picture's size: a texel with nothing in it (its rays were of what
+// stands before the water) takes the mean of its lit neighbours. The title's upscale reads both at
+// a silhouette, and the empty ones drew a black or teal edge round piers, boats and figures.
+// shortcut: in place, so a run may fill a texel or two more; a second image if that ever shows.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void spread(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h || any(reflected[at.xy] > 0.0)) return;
+    float3 sum = 0;
+    float n = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        int2 q = int2(at.xy) + int2(x, y);
+        if (any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
+        float3 c = reflected[q];
+        if (any(c > 0.0) && !any(isnan(c)) && !any(isinf(c))) { sum += c; n++; }
+    }
+    if (n > 0.0) reflected[at.xy] = sum / n;
 }
 #endif
 
@@ -907,7 +961,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
                 float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
                 cells[slot] = float4(share, 1.0, 0.0, 0.0);
             } else {
-                cells[slot] = float4(max(now - was, 0.0), 1.0);
+                // The sky gets none of it.
+                cells[slot] = float4(c.z >= 999.0 ? 0.0 : max(now - was, 0.0), 1.0);
             }
         }
     }
@@ -958,6 +1013,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
+    /// As `bound`.
+    spread: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -993,6 +1050,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let spread = pipeline("SPREAD", s!("spread"))
+        .inspect_err(|e| tracing::warn!(error = %e, "the water's reflections keep their empty edges"))
+        .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1004,6 +1064,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         bound,
+        spread,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -1407,9 +1468,15 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip([share, sky]) {
+    for (to, v) in words.iter_mut().zip([share, sky_reflected(sky, crate::rtproxy::outdoors())]) {
         *to = v.to_bits();
     }
+    bound_pass(list, pass, bound, views, words);
+    true
+}
+
+/// Records `pso`, a pass over the reflections' image alone, with `words` for its constants.
+fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &Views, words: [u32; 12]) {
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just used the image through this view, so its texture is in the
@@ -1423,10 +1490,27 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        l.SetPipelineState(bound);
+        l.SetPipelineState(pso);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
+}
+
+/// The share of the title's sky in reflections that found nothing: at least as far as the camera is
+/// `outdoors`. The light around is bright at night near a lit car, and a texel of it among
+/// neighbours that reflect the dark street is a white dot: the car looked covered in snow.
+fn sky_reflected(asked: f32, outdoors: Option<f32>) -> f32 {
+    asked.max(outdoors.unwrap_or(0.0))
+}
+
+/// The empty texels at the edges of the water's reflections (`spread` in [`SOURCE`]), after the miss
+/// program of the water's layer; else as [`without_depth`].
+pub(crate) fn spread_water(list: &HostList, views: &Views) -> bool {
+    let Some(pass) = pass() else { return false };
+    let Some(spread) = &pass.spread else { return false };
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    bound_pass(list, pass, spread, views, [0; 12]);
     true
 }
 
@@ -1440,7 +1524,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+        (Role::Miss, _, Some(s)) => (s.share, sky_reflected(s.sky, crate::rtproxy::outdoors())),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
@@ -1472,14 +1556,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
+    words[8] = if role == Role::Radiance { follow() } else { 0.0 }.to_bits();
+    let outdoors = crate::rtproxy::outdoors();
     let (sky_share, lowest, of_air, of_alpha, most) =
-        by_place(crate::rtproxy::outdoors(), floor(), sky(), most, larp_shader::soft_rt());
+        by_place(outdoors, floor(), sky(), most, larp_shader::soft_rt());
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
-    words[11] = once_word(once()).to_bits();
+    words[11] = once_by_place(once_word(once()), outdoors).to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
     let l = &list.list;
@@ -1545,6 +1630,7 @@ mod tests {
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
+            ("SPREAD", s!("spread")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}
@@ -1720,12 +1806,42 @@ mod tests {
         assert!(settled(most) < 0.1, "{}", settled(most));
     }
 
+    /// The sky's warm light left on a figure in a grey tunnel, as `raise` puts it on: at `most`
+    /// times the estimate it still tints the figure, and under a roof nothing of it is left.
+    #[test]
+    fn a_roof_takes_the_skys_colour_off_a_figure() {
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let raised = |most: f32| {
+            let (found, sky) = ([0.1f32; 3], [9.0f32, 4.0, 2.0]);
+            let fit = (luma(found) * most / luma(sky)).min(1.0);
+            [0, 1, 2].map(|k| found[k].max(sky[k] * fit))
+        };
+        assert!(raised(1.0)[0] > 1.7 * raised(1.0)[2], "{:?}", raised(1.0));
+        assert_eq!(raised(by_place(Some(0.0), 0.03, 0.8, 4.0, true).4), [0.1; 3]);
+    }
+
+    #[test]
+    fn the_mean_settles_by_time_not_by_frames() {
+        let after = |rate: usize| (0..rate).fold(1.0f32, |v, _| v * (1.0 - follow_of(1.0 / rate as f32)));
+        assert!((follow_of(1.0 / 30.0) - 0.04).abs() < 1e-5);
+        assert!((after(15) - after(60)).abs() < 1e-3, "{} {}", after(15), after(60));
+    }
+
+    #[test]
+    fn feedback_is_taken_off_in_rooms_only() {
+        let word = once_word(parse_once(DEFAULT_ONCE));
+        assert_eq!((once_by_place(word, Some(1.0)), once_by_place(word, Some(0.0))), (0.0, -0.4));
+        assert_eq!(once_by_place(1.0, Some(1.0)), 1.0);
+        // And a street reflects its sky, a room its light.
+        assert_eq!((sky_reflected(0.0, Some(1.0)), sky_reflected(0.0, Some(0.0)), sky_reflected(0.3, None)), (1.0, 0.0, 0.3));
+    }
+
     #[test]
     fn rooms_get_the_floor_and_streets_the_sky() {
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
         // No sky's light in a room: a roof keeps it out.
-        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.25, 0.5, 1.0));
+        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.25, 0.5, 0.0));
         assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true), (0.8, 0.015, 1.0, 1.0, 1.0));
         assert_eq!((env_sky(None), env_sky(Some("0.5")), env_sky(Some("nan")), env_sky(Some("9"))), (0.8, 0.5, 0.8, 2.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));

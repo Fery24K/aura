@@ -133,9 +133,12 @@ impl State {
         };
         // The alpha layer too unless `LARP_AMBIENT_SPECULAR_ALPHA=0`.
         let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA)) {
+        let water = role == Role::Miss && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA));
+        if water {
             crate::ambient::note_miss(MissNote::Water);
-            return false;
+            if layer == crate::ambient::MISS_ALPHA {
+                return false;
+            }
         }
         if self.heaps[0] == 0 {
             return false;
@@ -233,6 +236,17 @@ impl State {
             }),
             _ => entry(ResourceType::Uav, at),
         };
+        if water {
+            // Its light stays the title's; only the empty texels at its edges are filled.
+            return image.is_some_and(|(of, image)| {
+                of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && of.Format.0 == R11G11B10_FLOAT
+                    && crate::ambient::spread_water(
+                        list,
+                        &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height] },
+                    )
+            });
+        }
         // The neutral probe light has no depth dependency.
         let neutral_view = || {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(at.0)) else { return false };
