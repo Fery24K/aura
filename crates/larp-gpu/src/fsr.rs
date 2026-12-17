@@ -366,14 +366,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            // AURA: lone bright pixels out of the colour FSR reads (`crate::firefly`).
+            let firefly = host[0].and_then(|color| crate::firefly::before(list, state, color));
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
+                *resource = match (i, &firefly, host[i]) {
+                    (0, Some((copy, _)), _) => ffx::resource(copy, ffx::STATE_COMPUTE_READ),
+                    (_, _, Some(h)) => ffx::resource(h, stated),
+                    _ => ffx::Resource::NONE,
                 };
             }
             let sharpness = crate::sharpen::strength();
@@ -383,6 +386,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if let Some((_, back)) = firefly {
+                crate::barriers::record_textures(&list.list, &[back]);
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

@@ -119,6 +119,7 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+mod firefly;
 mod memory;
 mod shadow;
 mod safecopy;

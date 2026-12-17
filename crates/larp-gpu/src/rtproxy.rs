@@ -373,10 +373,10 @@ pub(crate) fn outdoors() -> Option<f32> {
     Some(((open - 0.15) / 0.35).clamp(0.0, 1.0))
 }
 
-/// `was` after `dt` seconds towards `open`, two thirds of the way in two seconds: from a street into
-/// a tunnel the light goes between 1.5 and 5 s after the roof.
+/// `was` after `dt` seconds towards `open`, two thirds of the way in 1.2 s: from a street into a
+/// tunnel the light goes within three seconds of the roof (at 2 s its blue stayed on in garages).
 fn settle(was: f32, open: f32, dt: f32) -> f32 {
-    open + (was - open) * (-dt / 2.0).exp()
+    open + (was - open) * (-dt / 1.2).exp()
 }
 
 /// The part of 32 directions 30 degrees or more above the horizon that leave `grid` free from `at`.
@@ -1341,12 +1341,12 @@ mod tests {
         assert_eq!((pace_of(8), pace_of(12), pace_of(16)), (PACE_SMALL, PACE_SMALL, PACE));
     }
 
-    /// A second under a sign leaves a street a street; the same light at any rate of calls.
+    /// Half a second under a sign leaves a street a street; the same light at any rate of calls.
     #[test]
     fn the_place_changes_slowly() {
         let under = |calls: usize, s: f32| (0..calls).fold(1.0, |v, _| settle(v, 0.0, s / calls as f32));
-        assert!(under(1, 1.0) > 0.5);
-        assert!(under(1, 4.0) < 0.15);
+        assert!(under(1, 0.5) > 0.5);
+        assert!(under(1, 3.0) < 0.15);
         assert!((under(1, 1.0) - under(60, 1.0)).abs() < 1e-4);
     }
 

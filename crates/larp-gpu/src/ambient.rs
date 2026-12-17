@@ -289,15 +289,16 @@ fn band_now() -> Option<Band> {
     rt_band()
 }
 
-/// [`hold`] when `LARP_AMBIENT_HOLD` is unset. Half: what is on screen alone made looking down, or crouching before a counter, darken the place.
-const DEFAULT_HOLD: f32 = 0.5;
+/// [`hold`] when `LARP_AMBIENT_HOLD` is unset: without it looking down, or crouching before a
+/// counter, darkened the place; at a half the light of the place before stayed on for seconds
+/// after a door (a lit house left at night, a sunlit street before a garage).
+const DEFAULT_HOLD: f32 = 0.35;
 
 /// The multiples of the estimate the title's leftover light is kept
 /// between ([`bounds_of`]).
 /// `LARP_AMBIENT_HOLD=<share>` (0 to 0.9; unset: [`DEFAULT_HOLD`], 0: off): how much of a
 /// point's light comes from the room's slow mean instead of what is on screen
-/// now (0.2 without it), with the mean falling four times slower than it
-/// rises. For rooms that go dark when their lamp leaves the view (#305).
+/// now (0.2 without it). For rooms that go dark when their lamp leaves the view (#305).
 fn hold() -> f32 {
     static HOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| {
@@ -323,6 +324,16 @@ fn follow() -> f32 {
     let now = std::time::Instant::now();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     last.map_or(0.04, |t| follow_of(now.duration_since(t).as_secs_f32()))
+}
+
+/// AURA: `LARP_AMBIENT_EDGE=<strength>` (unset: 1; `0`: off): how sharply a texel's light leaves
+/// out the points at other depths (the `EDGE` of [`SOURCE`]).
+fn edge() -> f32 {
+    static EDGE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *EDGE.get_or_init(|| {
+        let v = std::env::var("LARP_AMBIENT_EDGE").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        if v.is_finite() && v > 0.0 { v.min(10.0) } else { 0.0 }
+    })
 }
 
 fn bounds() -> (f32, f32) {
@@ -502,7 +513,7 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
 /// without it): the share of the outdoors' light the shade gets, the least light of a room, and
 /// what is left of the caps of the air and of particles (a room's air at its walls' light is a
-/// white veil), and the most of the title's own light as a multiple of the estimate: not above it
+/// white veil: none is left under a roof, where nothing casts its shadows), and the most of the title's own light as a multiple of the estimate: not above it
 /// in a street and none of it under a roof, as the title leaves the sky's light on figures only.
 /// One as bright as the estimate still added its colour (`raise` keeps the larger of each channel),
 /// and one close to the eye is much of its own surroundings: it glowed orange in tunnels.
@@ -510,7 +521,7 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
 fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
     let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
-    (sky * out, floor * (1.0 - 0.5 * out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, out)
+    (sky * out, floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
 }
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
@@ -582,10 +593,16 @@ RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (PX * PY * 3)
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
-// the old 0.2), and the mean falls four times slower than it rises, so a lamp
-// leaving the view no longer darkens the room at once.
+// the old 0.2), so a lamp leaving the view darkens the room less.
 #ifndef HOLD
 #define HOLD 0.0
+#endif
+// AURA (`LARP_AMBIENT_EDGE`, [`edge`]): of the four points a texel takes its light between,
+// those farther than 1 / (2 EDGE) of its depth from it count for nearly nothing (0: as Darner
+// had it). At a window's edge the dithered pick took the outdoors' point behind the glass for
+// some texels and not their neighbours: white grains along every pane by day.
+#ifndef EDGE
+#define EDGE 0.0
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
 
@@ -630,8 +647,7 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
     float3 distant = 0;
     uint n = 0;
     for (uint k = 0; k < CELLS; k++) {
@@ -639,8 +655,14 @@ void mean() {
     }
     // Facing a wall there is none: what was seen last stays.
     if (n >= CELLS / 50) {
+        // It falls slowly (about 13 s): turned from a sunlit street to a shaded front, the shade
+        // lost its light within a second, and the title's exposure opened on the dark picture
+        // until windows and figures were white. A far larger drop is another time or place.
         float4 before = cells[OUTDOORS];
-        cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, distant / n, follow) : distant / n, 1.0);
+        float3 seen_now = distant / n;
+        float less = dot(seen_now, LUMA) / max(dot(before.rgb, LUMA), 1e-6);
+        float rate = less < 1.0 && less > 1.0 / 30.0 ? follow * 0.06 : follow;
+        cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, seen_now, rate) : seen_now, 1.0);
     }
 }
 #endif
@@ -698,10 +720,10 @@ RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is). With AIR_ROOM
-// (`LARP_AMBIENT_AIR_ROOM=1`, [`air_room_asked`]) the near air is held to the
-// lesser of the room's light and the surface's in that direction, so a room
-// mean raised by a menu, a lamp or the outdoors before cannot fill a dark
-// interior with a milky veil (old GitHub #1395).
+// ([`air_room_asked`]) the near air is held to a third of the lesser of the
+// room's light and the surface's in that direction, so a room mean raised by a
+// menu, a lamp or the outdoors before cannot fill a dark interior with a milky
+// veil (old GitHub #1395).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -720,7 +742,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #ifdef AIR_ROOM
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
     float room_luma = min(max(dot(room.rgb, LUMA), 0.0), seen_luma);
-    float cap = air * lerp(room_luma, seen_luma, far);
+    // The far end keeps the light of what is seen there: the street's haze through a garage's door.
+    float cap = lerp(air * 0.35 * room_luma, seen_luma * lerp(air, 1.0, far * far), far);
 #else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
@@ -732,6 +755,21 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+// The mean brightness of a texel's lit neighbours: the rays are few and random, and one that
+// found the sky among others that did not is a white grain on glass and paint. Texels the
+// program did not write are black and no neighbours; beside fewer than three lit ones, no bound.
+float beside(int2 p, uint w, uint h) {
+    float sum = 0, n = 0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        int2 q = p + int2(x, y);
+        if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
+        float3 c = reflected[q];
+        if (any(isnan(c)) || any(isinf(c)) || dot(c, LUMA) <= 0.0) continue;
+        sum += dot(c, LUMA);
+        n++;
+    }
+    return n < 3.0 ? 1e30 : sum / n;
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -782,13 +820,28 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    was *= min(1.0, min(dot(found, LUMA), 1.5 * beside(at.xy, w, h)) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
 #ifdef BOUND
 RWTexture2D<float3> reflected : register(u0);
+// The mean brightness of a texel's lit neighbours: the rays are few and random, and one that
+// found the sky among others that did not is a white grain on glass and paint. Texels the
+// program did not write are black and no neighbours; beside fewer than three lit ones, no bound.
+float beside(int2 p, uint w, uint h) {
+    float sum = 0, n = 0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        int2 q = p + int2(x, y);
+        if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
+        float3 c = reflected[q];
+        if (any(isnan(c)) || any(isinf(c)) || dot(c, LUMA) <= 0.0) continue;
+        sum += dot(c, LUMA);
+        n++;
+    }
+    return n < 3.0 ? 1e30 : sum / n;
+}
 // The same image where the scene's depth was not among the program's tables
 // (no point, no normal, so no reflected direction): each texel takes the
 // light the points around the surface seen there hold, whatever its
@@ -814,7 +867,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    was *= min(1.0, min(dot(found, LUMA), 1.5 * beside(at.xy, w, h)) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
@@ -857,6 +910,12 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+// Whether a texel is of another surface than both its neighbours. One over the depth is even
+// along a plane, however steep, so a road far ahead is none.
+bool lone(float a, float c, float b) {
+    float ka = c / a - 1.0, kb = c / b - 1.0;
+    return min(abs(ka), abs(kb)) > 0.02 && abs(ka + kb) > 0.02;
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -870,6 +929,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
+    // A texel with another surface on both sides has no slope to read: facing the eye. The one
+    // made up from its neighbours looked along the surface, its own object then shut it in
+    // wholly, and a dotted black line ran round figures, cars and window frames.
+    if (lone(l.z, c.z, r.z) || lone(u.z, c.z, d.z)) n = -normalize(c);
     // How open it is.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
@@ -885,7 +948,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        // Never shut: a crease is darker, not black.
+        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.4);
     }
     float3 found;
     if (constant > 0.0) {
@@ -906,7 +970,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float rel = abs(z - c.z) / c.z;
+        float w = (b.x * b.y + 1e-3) / (0.02 + rel);
+        if (EDGE > 0.0) w *= saturate(1.0 - 2.0 * EDGE * rel) + 1e-4;
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -984,7 +1050,7 @@ const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
-/// `LARP_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
+/// `LARP_AMBIENT_AIR_ROOM=0` turns it off (read once, when the passes are made): the air
 /// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
 /// camera to the lesser of the room's light and the light of the surface seen in that direction,
 /// instead of the room's light alone. Without it, in a dark interior whose room mean is raised by a
@@ -999,7 +1065,7 @@ fn switch_on(name: &str) -> bool {
 }
 
 fn air_room_asked() -> bool {
-    switch_on("LARP_AMBIENT_AIR_ROOM")
+    std::env::var_os("LARP_AMBIENT_AIR_ROOM").is_none_or(|v| v != "0")
 }
 
 struct Pass {
@@ -1010,6 +1076,8 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    /// The same for particles and glass, which AIR_ROOM is not for.
+    alpha: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
@@ -1026,7 +1094,11 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{SOURCE}", hold()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define HOLD {:?}\n#define EDGE {:?}\n{SOURCE}", hold(), edge()),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1046,6 +1118,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
+    let alpha = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
@@ -1062,6 +1135,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        alpha,
         reflect,
         bound,
         spread,
@@ -1468,7 +1542,8 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip([share, sky_reflected(sky, crate::rtproxy::outdoors())]) {
+    let outdoors = crate::rtproxy::outdoors();
+    for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors)]) {
         *to = v.to_bits();
     }
     bound_pass(list, pass, bound, views, words);
@@ -1503,6 +1578,13 @@ fn sky_reflected(asked: f32, outdoors: Option<f32>) -> f32 {
     asked.max(outdoors.unwrap_or(0.0))
 }
 
+/// The share of the light around that a reflection that found nothing gets: a third in a street.
+/// Nothing hides the sky from such a ray, so the glass of a shaded front showed the open sky's
+/// light at its full, a white blotched sheet over the whole window.
+fn miss_share(asked: f32, outdoors: Option<f32>) -> f32 {
+    asked * (1.0 - 0.65 * outdoors.unwrap_or(0.0))
+}
+
 /// The empty texels at the edges of the water's reflections (`spread` in [`SOURCE`]), after the miss
 /// program of the water's layer; else as [`without_depth`].
 pub(crate) fn spread_water(list: &HostList, views: &Views) -> bool {
@@ -1524,7 +1606,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, sky_reflected(s.sky, crate::rtproxy::outdoors())),
+        (Role::Miss, _, Some(s)) => {
+            let outdoors = crate::rtproxy::outdoors();
+            (miss_share(s.share, outdoors), sky_reflected(s.sky, outdoors))
+        }
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
@@ -1590,7 +1675,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
             }
             Role::Air | Role::Alpha => {
-                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+                let pso = if role == Role::Alpha { &pass.alpha } else { &pass.air };
+                run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
                 if constant == 0.0 {
@@ -1652,24 +1738,21 @@ mod tests {
         let cells_luma = dot_luma([0.8, 0.8, 0.8]);
         let seen_luma = dot_luma([0.01, 0.01, 0.01]);
         let room = cells_luma.min(seen_luma);
-        let air = 1.5f32;
+        let cap = |air: f32, room: f32, seen: f32, far: f32| {
+            let (near, end) = (air * 0.35 * room, seen * (air + (1.0 - air) * far * far));
+            near + (end - near) * far
+        };
 
         // Near slices (far = 0): bounded by the wall, not the menu.
-        let cap_near = air * (room + (seen_luma - room) * 0.0);
-        let cap_far = air * (room + (seen_luma - room) * 1.0);
-        assert!((cap_near - air * seen_luma).abs() < 1e-6);
-        assert!((cap_far - air * seen_luma).abs() < 1e-6);
-        assert!(cap_near < 0.02, "cap_near {cap_near} should not blow out to menu level");
+        assert!(cap(1.0, room, seen_luma, 0.0) < 0.01);
+        assert!((cap(1.0, room, seen_luma, 1.0) - seen_luma).abs() < 1e-6);
 
-        // A dark room, looking towards a bright window.
-        let r_luma = dot_luma([0.03, 0.03, 0.03]);
-        let w_luma = dot_luma([2.0, 2.0, 2.0]);
-        let room_win = r_luma.min(w_luma);
-        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
-        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
-        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
-        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
-        assert!(cap_room_near < cap_room_far);
+        // A dark room, looking towards a bright window: under a roof (air = 0) none near, and
+        // what is outside keeps its haze.
+        let (r_luma, w_luma) = (dot_luma([0.03; 3]), dot_luma([2.0; 3]));
+        assert_eq!(cap(0.0, r_luma, w_luma, 0.0), 0.0);
+        assert!(cap(0.0, r_luma, w_luma, 0.3) < 0.03 * w_luma);
+        assert!((cap(0.0, r_luma, w_luma, 1.0) - w_luma).abs() < 1e-6);
     }
 
     #[test]
@@ -1834,6 +1917,8 @@ mod tests {
         assert_eq!(once_by_place(1.0, Some(1.0)), 1.0);
         // And a street reflects its sky, a room its light.
         assert_eq!((sky_reflected(0.0, Some(1.0)), sky_reflected(0.0, Some(0.0)), sky_reflected(0.3, None)), (1.0, 0.0, 0.3));
+        assert_eq!((miss_share(1.0, Some(0.0)), miss_share(1.0, None)), (1.0, 1.0));
+        assert!((miss_share(1.0, Some(1.0)) - 0.35).abs() < 1e-6);
     }
 
     #[test]
@@ -1841,7 +1926,7 @@ mod tests {
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
         // No sky's light in a room: a roof keeps it out.
-        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.25, 0.5, 0.0));
+        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.0, 0.5, 0.0));
         assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true), (0.8, 0.015, 1.0, 1.0, 1.0));
         assert_eq!((env_sky(None), env_sky(Some("0.5")), env_sky(Some("nan")), env_sky(Some("9"))), (0.8, 0.5, 0.8, 2.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
