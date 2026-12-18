@@ -672,11 +672,13 @@ void mean() {
     if (n >= CELLS / 50) {
         // It falls slowly (about 13 s): turned from a sunlit street to a shaded front, the shade
         // lost its light within a second, and the title's exposure opened on the dark picture
-        // until windows and figures were white. A far larger drop is another time or place.
+        // until windows and figures were white. AURA: however far it falls. A drop of over 30
+        // times went at once as "another time or place", but down a parking ramp the dark far end
+        // is that, seconds before the grid sees the roof; then the roof kept the ramp's light.
         float4 before = cells[OUTDOORS];
         float3 seen_now = distant / n;
         float less = dot(seen_now, LUMA) / max(dot(before.rgb, LUMA), 1e-6);
-        float rate = less < 1.0 && less > 1.0 / 30.0 ? follow * 0.06 : follow;
+        float rate = less < 1.0 ? follow * 0.06 : follow;
         // AURA: under a roof it does not fall. Down a long ramp or tunnel what is far is the
         // tunnel itself, and within seconds the street's light was the tunnel's, its share gone.
         if ((chroma_scrub & 2u) != 0 && less < 1.0) rate = 0.0;
