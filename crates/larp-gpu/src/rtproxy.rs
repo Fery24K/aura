@@ -389,8 +389,25 @@ fn settle(was: f32, open: f32, dt: f32) -> f32 {
 
 /// The part of 32 directions 30 degrees or more above the horizon that leave `grid` free from `at`.
 fn open_above(grid: &[u64], origin: [i32; 3], at: [f32; 3]) -> f32 {
+    open_within(grid, origin, at, 0.5, 1.0)
+}
+
+/// The same between 5 and 25 degrees up: the open sides of a bridge or a lane under a building.
+/// Under the middle of a wide bridge none above is open, and the shade went dark there between
+/// two lit ends; a garage's walls shut these too.
+fn open_aside(grid: &[u64], origin: [i32; 3], at: [f32; 3]) -> f32 {
+    open_within(grid, origin, at, 0.087, 0.423)
+}
+
+/// How open the place is: the sky above, or less of it for open sides.
+fn sky_open(grid: &[u64], origin: [i32; 3], at: [f32; 3]) -> f32 {
+    open_above(grid, origin, at).max(0.7 * open_aside(grid, origin, at))
+}
+
+/// The part of 32 directions whose sine of height is from `low` to `high` that leave `grid` free.
+fn open_within(grid: &[u64], origin: [i32; 3], at: [f32; 3], low: f32, high: f32) -> f32 {
     let free = (0..32).filter(|&i| {
-        let up = 0.5 + 0.5 * (i as f32 + 0.5) / 32.0;
+        let up = low + (high - low) * (i as f32 + 0.5) / 32.0;
         let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
         let across = (1.0 - up * up).sqrt();
         (3..400).map(|n| n as f32 * 0.25).find_map(|t| {
@@ -466,7 +483,7 @@ fn worker(rx: Receiver<Msg>) {
             grid.fill(0);
             fill(&mut grid, origin, &instances, &bottoms)
         };
-        SKY_OPEN.store(open_above(&grid, origin, at).to_bits(), Relaxed);
+        SKY_OPEN.store(sky_open(&grid, origin, at).to_bits(), Relaxed);
         let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
         C[C_FILLS].fetch_add(1, Relaxed);
         let took = began.elapsed();
@@ -1377,6 +1394,34 @@ mod tests {
         slab(NZ / 2 - 3, 60);
         slab(NZ / 2 + 5, 20);
         assert_eq!(open_above(&grid, ORIGIN, [0.3, 0.3, 0.3]), 0.0);
+    }
+
+    /// A bridge's deck, 6 m up and 40 m across, over open sides: none of the sky above, some
+    /// of it aside; walls round the same place shut it.
+    #[test]
+    fn a_bridge_is_open_at_its_sides() {
+        let mut grid = vec![0u64; NX * NY * NZ / 64];
+        let mut set = |x: usize, y: usize, z: usize| {
+            let i = (z * NY + y) * NX + x;
+            grid[i / 64] |= 1 << (i % 64);
+        };
+        for y in NY / 2 - 40..NY / 2 + 40 {
+            for x in NX / 2 - 40..NX / 2 + 40 {
+                set(x, y, NZ / 2 + 12);
+            }
+        }
+        let bridge = |grid: &[u64]| sky_open(grid, ORIGIN, [0.3, 0.3, 0.3]);
+        let open = bridge(&grid);
+        assert!(open_above(&grid, ORIGIN, [0.3, 0.3, 0.3]) == 0.0 && open > 0.3 && open <= 0.7, "{open}");
+        for z in NZ / 2..NZ / 2 + 12 {
+            for k in NX / 2 - 40..NX / 2 + 40 {
+                for (x, y) in [(k, NY / 2 - 40), (k, NY / 2 + 39), (NX / 2 - 40, k), (NX / 2 + 39, k)] {
+                    let i = (z * NY + y) * NX + x;
+                    grid[i / 64] |= 1 << (i % 64);
+                }
+            }
+        }
+        assert_eq!(bridge(&grid), 0.0);
     }
 
     #[test]

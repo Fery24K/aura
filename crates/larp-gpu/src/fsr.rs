@@ -270,7 +270,35 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
+    less_ghosting(api, &mut context);
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+}
+
+/// `ffxConfigureDescUpscaleKeyValue`: a float key's value by `ptr`.
+#[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiConfigureUpscaleKey` (FSR 3.1.4 on): the title's reactive mask times this, and how
+/// strongly a change of shading takes history away.
+const REACTIVENESS_SCALE: u64 = 1;
+const SHADING_CHANGE_SCALE: u64 = 2;
+
+/// AURA: a smoke-like dark aura round figures, railings and trees before what changes from frame
+/// to frame (water, a street passing behind), with FSR and XeSS and not with the title's own
+/// TAAU (GitHub issue #81): the history kept the silhouette over the moving background. Both
+/// twice FSR's own; a runtime without the keys says no and keeps its own.
+fn less_ghosting(api: &ffx::Api, context: &mut ffx::Context) {
+    for (key, mut value) in [(REACTIVENESS_SCALE, 2.0f32), (SHADING_CHANGE_SCALE, 2.0)] {
+        let d = KeyValue { header: Header::new(ffx::CONFIGURE_UPSCALE_KEYVALUE), key, u64: 0, ptr: (&raw mut value).cast() };
+        // SAFETY: the runtime's call on its live context, with our description and value alive for it.
+        let result = unsafe { (api.configure)(context, &d.header) };
+        tracing::info!(key, value, result, "FSR: less ghosting at silhouettes (0: taken)");
+    }
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -378,6 +406,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     (_, _, Some(h)) => ffx::resource(h, stated),
                     _ => ffx::Resource::NONE,
                 };
+            }
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                // Whether the title's reactive and transparency masks reach the runtime (#81).
+                let named: Vec<bool> = named.iter().map(|r| !r.is_null()).collect();
+                let host: Vec<bool> = host.iter().map(Option::is_some).collect();
+                tracing::info!(
+                    ?named,
+                    ?host,
+                    jitter = ?title.jitter,
+                    vectors_scale = ?title.vectors_scale,
+                    render = ?title.render,
+                    "FSR: the first dispatch's inputs (colour, depth, motion, exposure, reactive, transparency, output)"
+                );
             }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);

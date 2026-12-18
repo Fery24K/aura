@@ -551,6 +551,12 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| chroma_scrub_for(std::env::var_os("LARP_AMBIENT_CHROMA_SCRUB").as_deref()))
 }
 
+/// AURA: under a roof, where the street's light as last seen is kept, not let fall to the
+/// place's own (`mean`).
+fn covered(outdoors: Option<f32>) -> bool {
+    outdoors.is_some_and(|o| o < 0.25)
+}
+
 fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| v == "1")
 }
@@ -581,6 +587,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    // Bit 0 the chroma scrub, bit 1 (AURA) under a roof, as `covered` says
     uint chroma_scrub;
     float least;
     float sky_share; float lowest;
@@ -670,6 +677,9 @@ void mean() {
         float3 seen_now = distant / n;
         float less = dot(seen_now, LUMA) / max(dot(before.rgb, LUMA), 1e-6);
         float rate = less < 1.0 && less > 1.0 / 30.0 ? follow * 0.06 : follow;
+        // AURA: under a roof it does not fall. Down a long ramp or tunnel what is far is the
+        // tunnel itself, and within seconds the street's light was the tunnel's, its share gone.
+        if ((chroma_scrub & 2u) != 0 && less < 1.0) rate = 0.0;
         cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, seen_now, rate) : seen_now, 1.0);
     }
 }
@@ -1006,7 +1016,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         // Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`):
         // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
         // spikes left by unbuilt/stale screen probes on thin foliage edges.
@@ -1655,7 +1665,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
     words[11] = once_by_place(once_word(once()), outdoors).to_bits();
-    words[12] = u32::from(chroma_scrub());
+    words[12] = u32::from(chroma_scrub()) | u32::from(covered(outdoors)) << 1;
     words[LEAST] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -2131,6 +2141,11 @@ mod tests {
         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
     }
 
+
+    #[test]
+    fn the_street_is_kept_under_a_roof_only() {
+        assert!(covered(Some(0.0)) && !covered(Some(0.5)) && !covered(None));
+    }
 
     #[test]
     fn chroma_scrub_is_opt_in() {
