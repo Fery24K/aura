@@ -119,22 +119,42 @@ fn times_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// AURA: one frame in this many is timed by what ran, for the line of the heaviest passes
+/// ([`heaviest`]): some thousand timestamps every two or three seconds, which no frame rate shows.
+const SAMPLE_EVERY: u64 = 32;
+
+/// Whether the frame recorded now is one of those.
+static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_GPU_TOP5` (on; `0` turns it off): those frames are timed. `LARP_CARD_TIMES` times all.
+#[inline(always)]
+fn sampled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_GPU_TOP5", "the heaviest GPU passes, timed one frame in 32") && !times()
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || sampled()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || sampled()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if sampled() {
+        1023
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -150,6 +170,11 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    } else if sampled() {
+        static PRESENTED: AtomicU64 = AtomicU64::new(0);
+        let timed = PRESENTED.fetch_add(1, Ordering::Relaxed) % SAMPLE_EVERY == 0;
+        SAMPLING.store(timed, Ordering::Relaxed);
+        FRAMES.fetch_add(u64::from(timed), Ordering::Relaxed);
     }
 }
 
@@ -273,6 +298,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    // Outside a timed frame only a list begun in one goes on.
+    if sampled() && !larp_tracy::ON && !SAMPLING.load(Ordering::Relaxed) && list.zones.key.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -297,7 +326,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || larp_tracy::connected() || SAMPLING.load(Ordering::Relaxed);
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -405,7 +434,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected() || SAMPLING.load(Ordering::Relaxed)) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -671,6 +700,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if sampled() {
+        sum(queue, &m.marks, t);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -870,6 +902,9 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    if sampled() {
+        heaviest();
+    }
     if !times() {
         return;
     }
@@ -976,6 +1011,57 @@ pub(crate) fn report() {
     }
 }
 
+/// The part of a frame the program named `name` (the title's own name, or a mark of the layer's)
+/// is of, for [`heaviest`]: the first whose words its name has.
+fn part_of(name: &str) -> &'static str {
+    const PARTS: [(&str, &[&str]); 8] = [
+        ("sombras", &["Shadow"]),
+        ("upscaler", &["TAA2", "Upscale", "FSR", "DLSS", "XeSS"]),
+        ("agua/reflexos", &["Water", "Reflect", "Mirror", "MIRROR", "SSR"]),
+        ("luz indireta/RT", &["Irradiance", "ScreenProbe", "Gather", "Raytrac", "RTAO", "SSRO", "stand-in", "Ambient", "Diffusion"]),
+        ("volumetricos", &["Volum", "Fog", "Scatter", "Cloud", "Sky"]),
+        ("transparencias", &["Alpha", "ptfx", "Vfx", "Particle", "Glass", "TRANSLUCENCY", "BLURTRANSMISSION"]),
+        ("pos-processamento", &["PostFX", "Exposure", "Bloom", "Blur", "Composite", "Sharpen", "Sharp", "DOF", "Lens"]),
+        ("materiais/geometria", &["PBR_MATERIAL", "Deferred", "Textured", "VBuffer", "GBuffer", "LinearDepth", "Entity", "Weathering", "Skin"]),
+    ];
+    PARTS.iter().find(|(_, words)| words.iter().any(|w| name.contains(w))).map_or("outros", |(part, _)| part)
+}
+
+/// AURA: the line of the heaviest passes, from the frames timed since the last ([`SAMPLE_EVERY`]):
+/// the card's time a frame on the graphics queue, by part of the frame, and the five heaviest
+/// programs (a pipeline's draws under its last stage's).
+fn heaviest() {
+    let frames = FRAMES.swap(0, Ordering::Relaxed) as f64;
+    let sums = [0, 1].map(|q| SUMS[q].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default());
+    let mut programs: std::collections::HashMap<String, f64> = Default::default();
+    let mut parts: std::collections::HashMap<&str, f64> = Default::default();
+    for (queue, sums) in sums.into_iter().enumerate() {
+        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
+            continue;
+        };
+        for (name, s) in sums {
+            let last = name.strip_prefix(DRAWS).map_or(name.as_str(), |p| p.rsplit(" + ").next().unwrap_or(p));
+            let ms = s.ticks as f64 * 1e3 / hz as f64 / frames.max(1.0);
+            *parts.entry(part_of(last)).or_default() += ms;
+            *programs.entry(last.to_owned()).or_default() += ms;
+        }
+    }
+    if frames == 0.0 || programs.is_empty() {
+        return;
+    }
+    let all: f64 = parts.values().sum();
+    let list = |of: Vec<(String, f64)>, most: usize| {
+        let mut of = of;
+        of.sort_by(|a, b| b.1.total_cmp(&a.1));
+        of.iter().take(most).map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join("; ")
+    };
+    tracing::info!(
+        "gpu_pass_top5 (ms a frame, {frames:.0} frames timed, {all:.1} in all): {} | by part: {}",
+        list(programs.into_iter().collect(), 5),
+        list(parts.into_iter().map(|(p, ms)| (p.to_owned(), ms)).collect(), 9)
+    );
+}
+
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
@@ -1007,7 +1093,7 @@ static SEEN_NAMES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, S
 
 /// Notes the title's name of the program `hash` from its `container` ([`SEEN_NAMES`]).
 pub(crate) fn note_name(hash: &str, container: &[u8]) {
-    if !times() {
+    if !draws_by_pipeline() {
         return;
     }
     const END: &[u8] = b"_Wrapped";
@@ -1036,7 +1122,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
-    let seen = (times() && !names.contains_key(hash))
+    let seen = (draws_by_pipeline() && !names.contains_key(hash))
         .then(|| SEEN_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(hash).cloned())
         .flatten();
     if let Some(name) = seen {
@@ -1046,5 +1132,25 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::part_of;
+
+    #[test]
+    fn programs_go_under_the_part_of_the_frame_they_draw() {
+        for (name, part) in [
+            ("PS_CascadeShadows_fade_a14f0f80 [pixel 00]", "sombras"),
+            ("PS_MirrorReflectionDeferredTextured_862306ef", "agua/reflexos"),
+            ("CS_ScreenProbes_Trace_0", "luz indireta/RT"),
+            ("PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7", "transparencias"),
+            ("TL_PS_PBR_MATERIAL_STANDARD_27310b67", "materiais/geometria"),
+            ("CS_TAA2_Sharpen_f954e59e", "upscaler"),
+            ("compute 0123456789abcdef", "outros"),
+        ] {
+            assert_eq!(part_of(name), part, "{name}");
+        }
     }
 }

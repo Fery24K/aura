@@ -25,14 +25,26 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Ranges placed again** (AURA, from vodka 0.7.7; `LARP_COPY_SLAB_REUSE`,
+//! on). In the card's memory a range freed is given to a later copy
+//! ([`Reuse`]): the buffer carries a tag whose last release, with the
+//! buffer's, gives the range back once every submission running then has
+//! finished, and a range placed before is zeroed on the copy queue ahead of
+//! every list that can use it (`Host::flush_slab_zeros`). On a 6 GB card the
+//! ranges never placed again held 458 MB of 888. The PC-side heaps
+//! ([`SHARED`]), and the card's with the switch off, work as above.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
 };
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 /// The bytes of a heap. AURA: 4 MB, vodka 0.7.7's slab size, was 16: one copy that lives on
 /// keeps its whole heap, and on a 6 GB card the heaps kept 720 MB for 436 MB of copies alive.
@@ -176,17 +188,262 @@ pub(crate) fn bytes() -> [u64; 2] {
 }
 
 /// A fresh range for an owned copy, or None to commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+}
+
+/// The buffer of an owned copy, in a range of its own that reads zero, or
+/// None to commit it on its own.
+pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Option<Placed>)> {
+    let host = crate::host::host()?;
+    if reuse_on() {
+        return Some((reused(size, |heap, at| host.owned_title_buffer(size, Some((heap, at))))?, None));
+    }
+    let (heap, offset, placed) = place(size)?;
+    let buffer = host
+        .owned_title_buffer(size, Some((&heap, offset)))
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+    Some((buffer, Some(placed)))
+}
+
+// ---- ranges placed again ----
+
+fn reuse_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB_REUSE", "reuse freed copy-slab ranges")
+}
+
+/// A heap whose freed ranges are placed again.
+struct ReuseHeap<H> {
+    id: u64,
+    heap: H,
+    /// Where the part never placed starts: it still reads zero.
+    tail: u64,
+    /// The freed ranges below `tail` (offset, bytes), none touching another.
+    free: BTreeMap<u64, u64>,
+    live: u64,
+}
+
+impl<H> ReuseHeap<H> {
+    /// A place for `bytes`, and whether it was placed before: the part never
+    /// placed first, then (`can_zero`) the first freed range that holds it.
+    fn take(&mut self, bytes: u64, can_zero: bool) -> Option<(u64, bool)> {
+        let place = if HEAP - self.tail >= bytes {
+            let at = self.tail;
+            self.tail += bytes;
+            (at, false)
+        } else {
+            let (&at, &len) = self.free.iter().find(|&(_, &len)| can_zero && len >= bytes)?;
+            self.free.remove(&at);
+            if len > bytes {
+                self.free.insert(at + bytes, len - bytes);
+            }
+            (at, true)
+        };
+        self.live += bytes;
+        Some(place)
+    }
+
+    /// `[at, at + bytes)` is free again, joined with the ranges it touches.
+    fn give(&mut self, mut at: u64, bytes: u64) {
+        let mut len = bytes;
+        if let Some((&before, &its)) = self.free.range(..at).next_back()
+            && before + its == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += its;
+        }
+        if let Some(its) = self.free.remove(&(at + len)) {
+            len += its;
+        }
+        self.free.insert(at, len);
+        self.live -= bytes;
+    }
+}
+
+struct Reuse<H> {
+    heaps: Mutex<Vec<ReuseHeap<H>>>,
+    counts: &'static Counts,
+}
+
+static REUSE: Reuse<ID3D12Heap> = Reuse { heaps: Mutex::new(Vec::new()), counts: &COUNTS };
+
+impl<H: Clone> Reuse<H> {
+    /// A range for `size` bytes, in the fullest heap that holds it, so that
+    /// sparse ones empty; else in a new one (`make`), within [`may_grow`].
+    fn allocate(&'static self, size: u64, can_zero: bool, make: impl FnOnce() -> Option<H>) -> Option<Slot<H>> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        let counts = self.counts;
+        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        heaps.sort_unstable_by_key(|h| std::cmp::Reverse(h.live));
+        let place = |h: &mut ReuseHeap<H>| {
+            let (offset, again) = h.take(bytes, can_zero)?;
+            counts.live.fetch_add(bytes, Relaxed);
+            Some(Slot { of: self, heap: h.heap.clone(), id: h.id, offset, bytes, again })
+        };
+        if let Some(slot) = heaps.iter_mut().find_map(place) {
+            return Some(slot);
+        }
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            return None;
+        }
+        counts.kept.fetch_add(HEAP, Relaxed);
+        // Not under the lock: making a heap is a call into the kernel.
+        drop(heaps);
+        let Some(heap) = make() else {
+            counts.kept.fetch_sub(HEAP, Relaxed);
+            return None;
+        };
+        let mut made = ReuseHeap { id: crate::host::fresh_id(), heap, tail: 0, free: BTreeMap::new(), live: 0 };
+        let slot = place(&mut made);
+        self.heaps.lock().unwrap_or_else(|e| e.into_inner()).push(made);
+        slot
+    }
+}
+
+/// A range taken, given back when dropped.
+struct Slot<H: 'static> {
+    of: &'static Reuse<H>,
+    heap: H,
+    id: u64,
+    offset: u64,
+    bytes: u64,
+    /// Placed before: it holds a gone copy's bytes until it is zeroed.
+    again: bool,
+}
+
+impl<H> Drop for Slot<H> {
+    fn drop(&mut self) {
+        let counts = self.of.counts;
+        let mut heaps = self.of.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = heaps.iter().position(|h| h.id == self.id) else { return };
+        heaps[i].give(self.offset, self.bytes);
+        counts.live.fetch_sub(self.bytes, Relaxed);
+        // One empty heap is kept for what comes next.
+        let gone = (heaps[i].live == 0 && heaps.iter().any(|h| h.id != self.id && h.live == 0)).then(|| heaps.swap_remove(i));
+        drop(heaps);
+        if gone.is_some() {
+            counts.kept.fetch_sub(HEAP, Relaxed);
+        }
+    }
+}
+
+/// The COM object a buffer holds its [`Slot`] by: released with the buffer,
+/// it retires the slot, as a submission still running may use the range.
+#[repr(C)]
+struct SlotTag<H: 'static> {
+    methods: &'static IUnknown_Vtbl,
+    refs: AtomicU32,
+    slot: Slot<H>,
+}
+
+impl<H: Send + Sync> SlotTag<H> {
+    const METHODS: IUnknown_Vtbl =
+        IUnknown_Vtbl { QueryInterface: Self::query, AddRef: Self::add_ref, Release: Self::release };
+
+    fn unknown(slot: Slot<H>) -> IUnknown {
+        let tag = Box::new(Self { methods: &Self::METHODS, refs: AtomicU32::new(1), slot });
+        // SAFETY: repr(C) with the vtable first, and one reference, ours.
+        unsafe { IUnknown::from_raw(Box::into_raw(tag).cast()) }
+    }
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+        if out.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: COM's contract: a live tag and the caller's pointers.
+        unsafe {
+            if !iid.is_null() && *iid == IUnknown::IID {
+                Self::add_ref(this);
+                *out = this;
+                return S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: a live tag.
+        unsafe { &*this.cast::<Self>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: a live tag; this consumes one reference.
+        let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: the last reference to the box [`Self::unknown`] made.
+            let tag = unsafe { Box::from_raw(this.cast::<Self>()) };
+            crate::host::retire(tag.slot);
+        }
+        left
+    }
+}
+
+/// Zeros to copy into ranges placed again ([`LARGEST`] bytes; a committed
+/// buffer, made zeroed and never written).
+pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
+    static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    ZEROS.get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, LARGEST)).as_ref()
+}
+
+/// Buffers in ranges placed before, with their bytes, to be zeroed ahead of
+/// the next submission; the flag spares the lock when there are none.
+static TO_ZERO: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+static ZEROS_WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn zeros_waiting() -> bool {
+    ZEROS_WAITING.load(Acquire)
+}
+
+pub(crate) fn take_zeros() -> Vec<(ID3D12Resource, u64)> {
+    let mut waiting = TO_ZERO.lock().unwrap_or_else(|e| e.into_inner());
+    ZEROS_WAITING.store(false, Release);
+    std::mem::take(&mut *waiting)
+}
+
+/// The buffer `make` places in a range of [`REUSE`], holding the range until
+/// it is gone; queued to be zeroed, before anyone knows it, if the range was
+/// placed before.
+fn reused(size: u64, make_in: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+    // {5A916B22-1939-4F86-A8DA-561BE265CD84}
+    const KEY: GUID = GUID::from_u128(0x5a91_6b22_1939_4f86_a8da_561b_e265_cd84);
+    let slot = REUSE.allocate(size, zero_source().is_some(), || make(false))?;
+    let buffer = make_in(&slot.heap, slot.offset)?;
+    let again = slot.again;
+    let tag = SlotTag::unknown(slot);
+    // SAFETY: a plain call on a live object, which takes a reference of its own.
+    if let Err(e) = unsafe { buffer.SetPrivateDataInterface(&KEY, &tag) } {
+        // Nothing would say when the buffer is gone: the range stays taken.
+        std::mem::forget(tag);
+        tracing::warn!(error = %e, "host copies: a buffer could not be made to hold its range");
+        return None;
+    }
+    if again {
+        TO_ZERO.lock().unwrap_or_else(|e| e.into_inner()).push((buffer.clone(), size));
+        ZEROS_WAITING.store(true, Release);
+    }
+    Some(buffer)
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
 /// itself before publishing it, including when it is a staging buffer
 /// whose lifetime can extend past the shadow's.
-pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, Option<Placed>)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
         return None;
+    }
+    if !shared && reuse_on() {
+        let host = crate::host::host()?;
+        let buffer = reused(size, |heap, at| host.uav_buffer_from(heap, at, size))?;
+        crate::host::note_buffer("unordered access", &buffer, size);
+        return Some((buffer, None));
     }
     let (heap, offset, placed) = if shared {
         SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true))?
@@ -198,7 +455,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
-    Some((buffer, placed))
+    Some((buffer, Some(placed)))
 }
 
 fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
@@ -266,6 +523,103 @@ mod tests {
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
         assert!(shadow_buffer(0, true).is_none());
         assert!(shadow_buffer(LARGEST + 1, false).is_none());
+    }
+
+    fn reuse() -> &'static Reuse<u32> {
+        Box::leak(Box::new(Reuse { heaps: Mutex::default(), counts: counts() }))
+    }
+
+    /// A range freed is placed again, and said to need zeros, once the part
+    /// never placed is used up; freed neighbours join.
+    #[test]
+    fn freed_ranges_join_and_are_placed_again_marked_for_zeros() {
+        let r = reuse();
+        let mut all: Vec<_> = (0..4).map(|_| r.allocate(LARGEST, true, || Some(1)).unwrap()).collect();
+        assert!(all.iter().all(|s| !s.again));
+        all.drain(1..3);
+        assert_eq!((r.counts.live.load(Relaxed), r.counts.kept.load(Relaxed)), (2 * LARGEST, HEAP));
+        // Without zeros to copy, no range is placed again.
+        assert!(r.allocate(ALIGN, false, || None).is_none());
+        assert_eq!(r.counts.kept.load(Relaxed), HEAP);
+        assert_eq!(r.heaps.lock().unwrap()[0].free, BTreeMap::from([(LARGEST, 2 * LARGEST)]));
+        let small = r.allocate(1, true, || unreachable!()).unwrap();
+        assert_eq!((small.offset, small.bytes, small.again), (LARGEST, ALIGN, true));
+        drop((all, small));
+        assert_eq!(r.counts.live.load(Relaxed), 0);
+        // One empty heap stays.
+        assert_eq!(r.counts.kept.load(Relaxed), HEAP);
+    }
+
+    /// The range goes back with the last reference to the buffer's tag.
+    #[test]
+    fn a_range_is_held_until_its_tag_is_gone() {
+        let r = reuse();
+        let tag = SlotTag::unknown(r.allocate(LARGEST, true, || Some(1)).unwrap());
+        let other = tag.cast::<IUnknown>().unwrap();
+        drop(tag);
+        assert_eq!(r.counts.live.load(Relaxed), LARGEST);
+        drop(other);
+        assert_eq!(r.counts.live.load(Relaxed), 0);
+    }
+
+    /// On a card (passes without one): the range is the buffer's until D3D12 lets go of the buffer.
+    #[test]
+    fn a_placed_buffer_gives_its_range_back_when_it_is_gone() {
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Direct3D12::*};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creations on a device of the test's own.
+        unsafe {
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            let r: &'static Reuse<ID3D12Heap> = Box::leak(Box::new(Reuse { heaps: Mutex::default(), counts: counts() }));
+            let slot = r
+                .allocate(ALIGN, true, || {
+                    let desc = D3D12_HEAP_DESC {
+                        SizeInBytes: HEAP,
+                        Properties: properties(false),
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    };
+                    let mut heap = None;
+                    device.CreateHeap(&desc, &mut heap).ok()?;
+                    heap
+                })
+                .unwrap();
+            let mut buffer: Option<ID3D12Resource> = None;
+            device
+                .CreatePlacedResource(&slot.heap, slot.offset, &crate::poolheap::buffer_desc(ALIGN), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .unwrap();
+            let buffer = buffer.unwrap();
+            buffer.SetPrivateDataInterface(&GUID::from_u128(1), &SlotTag::unknown(slot)).unwrap();
+            let other = buffer.clone();
+            drop(buffer);
+            assert_eq!(r.counts.live.load(Relaxed), ALIGN);
+            drop(other);
+            assert_eq!(r.counts.live.load(Relaxed), 0);
+        }
+    }
+
+    /// The case that held 888 MB for 430 alive: one copy in seven lives long.
+    /// No two copies alive ever share bytes, and the heaps stay near what is alive.
+    #[test]
+    fn long_lived_copies_no_longer_hold_whole_heaps() {
+        let r = reuse();
+        let mut alive: std::collections::VecDeque<(u32, Slot<u32>)> = Default::default();
+        let mut heap = 0;
+        for n in 0..60_000u32 {
+            alive.retain(|(until, _)| *until > n);
+            let size = ALIGN * u64::from(1 + n % 5);
+            let slot = r.allocate(size, true, || { heap += 1; Some(heap) }).expect("placed");
+            if n % 1_000 == 0 {
+                let clash = alive.iter().any(|(_, s)| s.id == slot.id && s.offset < slot.offset + slot.bytes && slot.offset < s.offset + s.bytes);
+                assert!(!clash, "two copies in one range at {n}");
+            }
+            alive.push_back((n + if n % 7 == 0 { 3_000 } else { 100 }, slot));
+        }
+        let (live, kept) = (r.counts.live.load(Relaxed), r.counts.kept.load(Relaxed));
+        assert!(kept * 10 <= live * 13, "kept {kept} live {live}");
     }
 
     #[test]

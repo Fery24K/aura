@@ -1240,17 +1240,6 @@ const FOG_HELD: &[u32] = &[
     // PS_OutlinesRender: the line it draws round marked objects, at no strength.
     Code { len: 1856, fnv: 0x43a50a35d9ac8c84, every_host: true, from: 0x4e0, to: 0x4e4,
         words: &[0x7E1E_0280] }, // v_mov_b32 v15, 0 (v_mul_legacy_f32 v15, s7, v10)
-    // PS_CalculateExposure: it closes twice as fast as the title has it, and opens as before. Out
-    // of a dark place the picture stayed white for a second or two: without rays the dark is
-    // darker here, so there is more to come back from. (v3: the change's sign, v5: its speed; the
-    // title's bound at the target follows.)
-    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x258, to: 0x25c, words: &[0xBF82_0051] }, // s_branch to the padding
-    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x3a0, to: 0x3b0, words: &[
-        0x1E0C_0680, // v_min_f32 v6, 0, v3
-        0x060C_0D03, // v_add_f32 v6, v3, v6
-        0x0E08_0D05, // v_mul_legacy_f32 v4, v5, v6
-        0xBF82_FFAB, // s_branch back
-    ] },
     // CS_ApplyCombinedDeferred[AddFogMod]: haze = picture * transmittance + scattered light, the
     // last from the ray-marched images of it (the volume `clear_air` of larp-gpu's `ambient`
     // bounds is only what it falls back on). Without rays nothing holds the sky's light out of
@@ -1813,12 +1802,13 @@ const FOG_HELD: &[u32] = &[
     Code { len: 25344, fnv: 0x4fb7e79d190ba555, every_host: true, from: 0x5140, to: 0x5148, words: &[0xBF82_0463] }, // PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7
     Code { len: 25344, fnv: 0x4fb7e79d190ba555, every_host: true, from: 0x62d0, to: 0x6300, words: &[0xD507_0071, 0x0000_2612, 0x8491_1211, 0x8011_FF11, 0x0100_0000, 0xBF08_1110, 0x8511_F2FF, 0x3ECC_CCCD, 0x0EDC_DC11, 0x0EE0_E011, 0x0EE2_E211, 0xBF82_FB92] },
     // PS_CalculateExposure: its bound on brightening (the larger of s24, s25, in EV) up by its
-    // span, at most 1 EV. Out of the sun into a covered lane or garage the picture was black
+    // span, at most half an EV (1 EV opened so far that a lit door turned to was white, and the
+    // picture pumped). Out of the sun into a covered lane or garage the picture was black
     // while the title's exposure sat at that bound; without rays there is less light in the
     // shade to open on. A span of none (an exposure held, as in cutscenes) stays held, and
     // the bound on darkening is the title's, so the sun is as it was.
     Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x1cc, to: 0x1d4, words: &[0xBF82_0078, 0xBF80_0000] }, // s_branch to the padding
-    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x3b0, to: 0x3d8, words: &[0xD510_0007, 0x0000_3218, 0xD50F_0008, 0x0000_3218, 0x0812_1107, 0x1E12_12F2, 0x060E_1307, 0xD557_0006, 0x041E_1103, 0xBF82_FF7F] }, // v_max_f32 v7, s24, s25; v_min_f32 v8, s24, s25; v9 = min(v7 - v8, 1.0); v7 += v9; v_med3_f32 v6, v3, v8, v7; s_branch back
+    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x3b0, to: 0x3d8, words: &[0xD510_0007, 0x0000_3218, 0xD50F_0008, 0x0000_3218, 0x0812_1107, 0x1E12_12F0, 0x060E_1307, 0xD557_0006, 0x041E_1103, 0xBF82_FF7F] }, // v_max_f32 v7, s24, s25; v_min_f32 v8, s24, s25; v9 = min(v7 - v8, 1.0); v7 += v9; v_med3_f32 v6, v3, v8, v7; s_branch back
     Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x204, to: 0x20c, words: &[0xD557_0000, 0x041E_1100] }, // v_med3_f32 v0, v0, v8, v7
     Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x298, to: 0x2a0, words: &[0xD557_000A, 0x041E_1104] }, // v_med3_f32 v10, v4, v8, v7
     // CS_Sharpen, PS_Sharpen: the title's sharpening, the picture plus a multiple of

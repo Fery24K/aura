@@ -662,7 +662,11 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // AURA: it falls over about 5 s under a roof and 7 in a street, and rises within the second as
+    // before. A lamp or a lit door going out of view took its light from the whole room at once, the
+    // title's exposure opened on the dark picture, and turning back was a white flash.
+    float sink = dot(now, LUMA) < dot(was.rgb, LUMA) ? ((chroma_scrub & 2u) != 0 ? 0.16 : 0.12) : 1.0;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow * sink) : now, 1.0);
     float3 distant = 0;
     uint n = 0;
     for (uint k = 0; k < CELLS; k++) {
@@ -882,6 +886,9 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
         found = lerp(seen_there, found, MEAN_SHARE);
     }
     found *= level;
+    // AURA: in a street no less than a little of the light far away (`strength`, in this pass):
+    // dark paint is seen by what it reflects, and between lamps a car was a black shape.
+    found = max(found, cells[OUTDOORS].rgb * strength);
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -1560,7 +1567,8 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.points);
     let mut words = [0u32; 12];
     let outdoors = crate::rtproxy::outdoors();
-    for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors)]) {
+    let far_light = 0.15 * outdoors.unwrap_or(0.0);
+    for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors), far_light]) {
         *to = v.to_bits();
     }
     bound_pass(list, pass, bound, views, words);
@@ -1585,6 +1593,132 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
         l.SetPipelineState(pso);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
+    }
+}
+
+/// AURA: a line a second of the title's exposure and the picture's mean light, to tell a jump of the
+/// one from a jump of the other. `PS_CalculateExposure` writes a texel of the exposure, its EV now
+/// and the EV it goes to; the mean is the keep's, before its smoothing is done with.
+pub(crate) mod exposure {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    /// `PS_CalculateExposure`'s hash.
+    const PROGRAM: &str = "00fae01469d3945d";
+    /// Where the mean's copy lies behind the texel's row.
+    const MEAN_AT: u64 = 256;
+
+    /// Copies of each are wanted for the next line.
+    static TEXEL: AtomicBool = AtomicBool::new(false);
+    static MEAN: AtomicBool = AtomicBool::new(false);
+
+    struct Back(ID3D12Resource, *const u8);
+    // SAFETY: a free-threaded object and its mapping, which lives as long.
+    unsafe impl Send for Back {}
+    // SAFETY: as above; only ever read here.
+    unsafe impl Sync for Back {}
+
+    fn back() -> Option<&'static Back> {
+        static BACK: OnceLock<Option<Back>> = OnceLock::new();
+        BACK.get_or_init(|| {
+            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, MEAN_AT + 16)?;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: a read-back buffer may stay mapped.
+            unsafe { buffer.Map(0, None, Some(&mut at)) }.ok()?;
+            Some(Back(buffer, at.cast()))
+        })
+        .as_ref()
+    }
+
+    /// Whether a draw is to be looked at for the exposure's ([`note_texel`]).
+    #[inline(always)]
+    pub(crate) fn wanted() -> bool {
+        TEXEL.load(Relaxed)
+    }
+
+    /// After the exposure's draw (stages `hashes`) into `target`, a texel of four half floats.
+    pub(crate) fn note_texel<'a>(list: &HostList, mut hashes: impl Iterator<Item = &'a str>, target: &ID3D12Resource) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if !hashes.any(|h| h == PROGRAM) || !TEXEL.swap(false, Relaxed) {
+            return;
+        }
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { target.GetDesc() };
+        let Some(back) = back().filter(|_| desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.SampleDesc.Count == 1) else {
+            return;
+        };
+        let [there, home] = crate::barriers::from_target(target);
+        crate::barriers::record_textures(&list.list, &[there]);
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call, not released.
+            pResource: unsafe { std::mem::transmute_copy(target) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&back.0) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: desc.Format, Width: 1, Height: 1, Depth: 1, RowPitch: 256 },
+                },
+            },
+        };
+        let texel = D3D12_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+        // SAFETY: an open list; locations of live resources in the states a copy needs.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&texel)) };
+        crate::barriers::record_textures(&list.list, &[home]);
+    }
+
+    /// After the keep made the mean: once a second the last line's numbers are said and the next
+    /// ones asked for. (A second old, so the card is done with them; mid-freeze they may repeat.)
+    pub(super) fn note_mean(list: &HostList, cells: &ID3D12Resource) {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+                return;
+            }
+            let first = last.replace(std::time::Instant::now()).is_none();
+            if !first && let Some(back) = back() {
+                // SAFETY: inside the mapped buffer, aligned; the card writes whole numbers.
+                let (texel, mean) = unsafe {
+                    (back.1.cast::<[u16; 4]>().read_volatile(), back.1.add(MEAN_AT as usize).cast::<[f32; 4]>().read_volatile())
+                };
+                let [_, now, target, _] = texel.map(crate::primitive::half_to_f32);
+                let luma = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2];
+                let outdoors = crate::rtproxy::outdoors();
+                tracing::info!(
+                    "exposure: exp_curr={now:.2} exp_target={target:.2} avg_luma={luma:.4} under_roof={} outdoors={:.2}",
+                    covered(outdoors),
+                    outdoors.unwrap_or(-1.0)
+                );
+            }
+            TEXEL.store(true, Relaxed);
+            MEAN.store(true, Relaxed);
+        }
+        let Some(back) = back().filter(|_| MEAN.swap(false, Relaxed)) else { return };
+        let moved = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed for the call, not released.
+                    pResource: unsafe { std::mem::transmute_copy(cells) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+            ..Default::default()
+        };
+        // SAFETY: an open list; the cells are in the unordered access state the pass left.
+        unsafe {
+            list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&back.0, MEAN_AT, cells, CELLS * 16, 16);
+            list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
     }
 }
 
@@ -1690,6 +1824,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                exposure::note_mean(list, &pass.cells);
             }
             Role::Air | Role::Alpha => {
                 let pso = if role == Role::Alpha { &pass.alpha } else { &pass.air };

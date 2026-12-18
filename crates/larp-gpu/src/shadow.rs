@@ -2382,8 +2382,8 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a heap shared with other such copies, in a range that is
+    /// new or zeroed ahead of its first use (`crate::ownedslab`).
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2404,11 +2404,8 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
+            slab = placed;
             Some(buffer)
         });
         let buffer = match pooled {
@@ -2615,7 +2612,7 @@ impl Shadow {
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
+                Some((buffer, placed)) => (buffer, None, placed),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };
@@ -5424,7 +5421,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         if data.is_null() {
             return None;
         }
-        slab = Some(place);
+        slab = place;
         Some((buffer, data.cast::<u8>()))
     });
     let Some((buffer, data)) = placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)) else {

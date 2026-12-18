@@ -106,6 +106,7 @@ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
@@ -424,6 +425,11 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// [`around`] a copy out of `texture`, which a draw just wrote as a target.
+pub(crate) fn from_target(texture: &ID3D12Resource) -> [Texture; 2] {
+    around(texture, WHOLE, LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE)
+}
+
 /// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
 /// `LAYOUT_UNORDERED_ACCESS` for compute writes and back to `LAYOUT_SHADER_RESOURCE`.
 pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
@@ -694,6 +700,13 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The call is on a direct list (set before [`read`]): the only kind a
+    /// target can be cleared on.
+    direct: bool,
+    /// The entries whose texture is cleared to zero ([`zeroed`]): the place
+    /// in `textures`, and the side (layout, access, sync) the title named,
+    /// which a second barrier takes it on to.
+    zeroing: Vec<(usize, (u32, u32, u32))>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -724,6 +737,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.zeroing.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -1076,7 +1090,27 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [mut before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // A pooled target the title reads unwritten: cleared between this
+        // barrier, which takes it to a target, and a second one to the side
+        // the title named ([`zeroed`]).
+        let cleared = self.direct
+            && r.layout[0] == LAYOUT_UNDEFINED
+            && r.flags & BARRIER_FLAG_DISCARD != 0
+            && (r.sync[0] | r.sync[1]) & SYNC_SPLIT == 0
+            && zeros_on()
+            && crate::poolheap::in_heap(&copy.texture)
+            && {
+                // SAFETY: a plain query on a live resource.
+                let d = unsafe { copy.texture.GetDesc() };
+                zeroed(r.layout, r.flags, d.Flags.0 as u32, d.Dimension.0, d.SampleDesc.Count, d.Format.0 as u32)
+            };
+        if cleared {
+            self.zeroing.push((self.textures.len(), after));
+            // The clear waits for whatever the members sharing its memory do.
+            before.2 = SYNC_ALL;
+            after = (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET);
+        }
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1106,7 +1140,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, cleared || written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1540,6 +1574,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        // SAFETY: a plain query on a live list.
+        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1562,8 +1598,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
+            // (One cleared ends in the layout the title named.)
+            let layout = read.zeroing.iter().find(|z| z.0 == i).map_or(texture.layout[1], |z| z.1.0);
+            list.stated(&read.copies[at], texture.sub, layout, says);
             invalidates_twin |= texture.discards_contents();
         }
         if invalidates_twin {
@@ -1575,7 +1613,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            // (A clear is a command: a list with one is not folded to its barriers.)
+            if read.twins.is_empty() && read.zeroing.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
@@ -1584,6 +1623,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        if !read.zeroing.is_empty() {
+            let mut on = Vec::with_capacity(read.zeroing.len());
+            for &(i, title) in &read.zeroing {
+                let t = &read.textures[i];
+                clear_to_zero(list, &read.copies[read.says[i].0], t.sub);
+                on.push(Texture {
+                    sync: [t.sync[1], title.2],
+                    access: [t.access[1], title.1],
+                    layout: [t.layout[1], title.0],
+                    resource: t.resource,
+                    sub: t.sub,
+                    flags: 0,
+                });
+            }
+            record(&list.list7, &[], &on);
         }
         if invalidates_twin {
             list.invalidate_twin_contents();
@@ -1597,6 +1652,88 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// `LARP_POOL_ZEROS` (on; `0` turns it off): pooled targets the title reads
+/// unwritten are cleared ([`zeroed`]).
+fn zeros_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_POOL_ZEROS", "alias pool: targets the title reads unwritten cleared to zero")
+}
+
+/// Whether a texture of the alias pool's heap is cleared at a title entry of
+/// `layout` (before, after) and `flags`, with resource flags `made`,
+/// dimension `dimension`, `samples` and DXGI `format`.
+///
+/// The title takes some of its targets out of the undefined layout with the
+/// discard flag straight into one its shaders read, and reads texels it
+/// never wrote: on the console the discard leaves the target's metadata
+/// saying cleared, and those reads give zero. Here the memory holds what
+/// another member of the pool wrote last: blocks of another picture over
+/// the focus view. From clancy-larp 1.9.8 (`CLANCY_POOL_ZEROS`), GPL-3.0;
+/// its copies into textures only shaders write, which cost a fifth of the
+/// frame rate, are left out.
+fn zeroed(layout: [u32; 2], flags: u32, made: u32, dimension: i32, samples: u32, format: u32) -> bool {
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    const TEXTURE_2D: i32 = 3;
+    const DIRECT_UNORDERED_ACCESS: u32 = 20;
+    // (A format no render target view clears.)
+    let typeless = matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97);
+    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | DIRECT_UNORDERED_ACCESS);
+    layout[0] == LAYOUT_UNDEFINED
+        && layout[1] != LAYOUT_UNDEFINED
+        && flags & BARRIER_FLAG_DISCARD != 0
+        && (unordered || !written_layout(layout[1]))
+        && samples == 1
+        && dimension == TEXTURE_2D
+        && made & ALLOW_DEPTH_STENCIL == 0
+        && made & ALLOW_RENDER_TARGET != 0
+        && !typeless
+}
+
+/// The flattened subresources barrier range `sub` names in a texture of
+/// `shape` (mips, slices, planes); a mip count of 0 names one by its index,
+/// or all (`u32::MAX`).
+fn subresources_named(sub: [u32; 6], shape: [u32; 3]) -> Vec<u32> {
+    let [mips, slices, planes] = shape;
+    if sub[1] == 0 {
+        return (0..mips * slices * planes).filter(|&i| sub[0] == u32::MAX || sub[0] == i).collect();
+    }
+    let range = |first: u32, n: u32, most: u32| first..first.saturating_add(n).min(most);
+    range(sub[4], sub[5], planes)
+        .flat_map(|p| range(sub[2], sub[3], slices).map(move |s| (p, s)))
+        .flat_map(|(p, s)| range(sub[0], sub[1], mips).map(move |m| m + s * mips + p * mips * slices))
+        .collect()
+}
+
+/// The subresources `sub` of `copy`, in RENDER_TARGET, cleared to zero on
+/// direct list `list`.
+fn clear_to_zero(list: &HostList, copy: &crate::resource::HostTexture, sub: [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a plain query on a live resource.
+    let format = unsafe { copy.texture.GetDesc() }.Format;
+    let shape = copy.shape();
+    for index in subresources_named(sub, shape) {
+        let view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: index % shape[0],
+                    FirstArraySlice: index / shape[0] % shape[1],
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        let handle = host.rtv(0, Some(&copy.texture), Some(&view));
+        // SAFETY: an open direct list; a view of a live texture in RENDER_TARGET.
+        unsafe { list.list.ClearRenderTargetView(handle, &[0.0; 4], None) };
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?shape, format = format.0, "alias pool: the first target the title reads unwritten cleared to zero (LARP_POOL_ZEROS, said once)"));
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -2151,6 +2288,27 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a pooled 2D colour target taken from no layout, with a discard,
+    /// to one the title reads is cleared.
+    #[test]
+    fn only_discarded_targets_read_unwritten_are_zeroed() {
+        const RGBA8: u32 = 28;
+        let read = [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE];
+        assert!(zeroed(read, 1, 0x1, 3, 1, RGBA8));
+        assert!(zeroed([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, 0x5, 3, 1, RGBA8));
+        assert!(!zeroed(read, 0, 0x1, 3, 1, RGBA8), "no discard");
+        assert!(!zeroed([LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE], 1, 0x1, 3, 1, RGBA8), "holds contents");
+        assert!(!zeroed([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 1, 0x1, 3, 1, RGBA8), "the title writes it");
+        assert!(!zeroed(read, 1, 0x4, 3, 1, RGBA8), "no target");
+        assert!(!zeroed(read, 1, 0x2, 3, 1, 40), "depth");
+        assert!(!zeroed(read, 1, 0x1, 3, 4, RGBA8) && !zeroed(read, 1, 0x1, 4, 1, RGBA8) && !zeroed(read, 1, 0x1, 3, 1, 27));
+        let shape = [4, 3, 1];
+        assert_eq!(subresources_named([1, 2, 1, 2, 0, 1], shape), [5, 6, 9, 10]);
+        assert_eq!(subresources_named([3, u32::MAX, 2, u32::MAX, 0, u32::MAX], shape), [11]);
+        assert_eq!(subresources_named([7, 0, 0, 0, 0, 0], shape), [7]);
+        assert_eq!(subresources_named([u32::MAX, 0, 0, 0, 0, 0], shape).len(), 12);
+    }
 
     #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {

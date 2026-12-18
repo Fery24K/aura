@@ -7235,6 +7235,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // Their buffers were queued to be zeroed before their bytes were:
+        // ahead of the bytes here too.
+        self.flush_slab_zeros(number);
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
@@ -7577,6 +7580,44 @@ impl Host {
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// Copies placed in ranges gone copies left (`crate::ownedslab`) are
+    /// zeroed on the copy queue, in a list of its own ahead of the bytes
+    /// going up into them, and both host queues go behind it at once:
+    /// whatever either is sent from here on finds them zeroed. Called under
+    /// the submission lock.
+    fn flush_slab_zeros(&self, number: u64) {
+        if !crate::ownedslab::zeros_waiting() {
+            return;
+        }
+        let zeros = crate::ownedslab::take_zeros();
+        let Some(source) = crate::ownedslab::zero_source().filter(|_| !zeros.is_empty()) else { return };
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list to zero host copies' ranges"));
+        };
+        // SAFETY: the list's last submission finished; `source` is never let
+        // go and holds the most a placed copy has, the buffers are kept below.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for (buffer, size) in &zeros {
+                    list.CopyBufferRegion(buffer, 0, source, 0, *size);
+                }
+                list.Close()?;
+                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("host copies' ranges could not be zeroed ({e})"));
+        }
+        keep_copy(number, (lease, list));
+        retire(zeros);
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            self.behind_copies(queue);
+        }
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -10376,6 +10417,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        self.flush_slab_zeros(this_submission);
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
@@ -10621,6 +10663,7 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        self.flush_slab_zeros(this_submission);
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
@@ -10689,6 +10732,8 @@ impl Host {
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
+        // What this preparing placed since: before anything of the submission runs.
+        self.flush_slab_zeros(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
