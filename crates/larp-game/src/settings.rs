@@ -81,6 +81,13 @@ pub enum Target {
     IndirectLight,
     /// Dark paint in a street reflects more of the light far away (`larp_gpu::ask_night_floor`).
     NightFloor,
+    /// How the street's light moves without ray tracing (`larp_gpu::ask_street`): 0 v11's, 1 new.
+    StreetLight,
+    /// How much light the shade gets (`larp_gpu::ask_look`): 0 v11's, 1 between, 2 contrast.
+    ShadeLook,
+    /// A part of it set apart (`larp_gpu::ask_look_part`): 0 the street's share, 1 under a roof,
+    /// 2 the darkest crease.
+    ShadePart(usize),
 }
 
 impl Target {
@@ -107,6 +114,9 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::IndirectLight => Some("stabilized"),
             Target::NightFloor => Some("off"),
+            Target::StreetLight => Some("new"),
+            Target::ShadeLook => Some("v11"),
+            Target::ShadePart(_) => Some("as Shade says"),
         }
     }
 
@@ -132,7 +142,10 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::IndirectLight
-            | Target::NightFloor => false,
+            | Target::NightFloor
+            | Target::StreetLight
+            | Target::ShadeLook
+            | Target::ShadePart(_) => false,
         }
     }
 }
@@ -656,6 +669,56 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_NIGHT_FLOOR"),
+    },
+    Setting {
+        key: "street_light",
+        page: Page::Picture,
+        label: "Street light at night",
+        about: "Without ray tracing. new: the day's light goes when night comes, and a lit crossing does not light up the street. v11: as before.",
+        target: Target::StreetLight,
+        choices: &[c("v11", 0.0), c("new", 1.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_STREET"),
+    },
+    Setting {
+        key: "shade_look",
+        page: Page::Picture,
+        label: "Shade",
+        about: "Light in the shade without ray tracing. v11: as before. middle, contrast: darker shade, stronger black.",
+        target: Target::ShadeLook,
+        choices: &[c("v11", 0.0), c("middle", 1.0), c("contrast", 2.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_LOOK"),
+    },
+    Setting {
+        key: "shade_street",
+        page: Page::Picture,
+        label: "Shade: street",
+        about: "Part of the street's light its shade gets, in place of the Shade option's (v11 100%, middle 80%, contrast 60%).",
+        target: Target::ShadePart(0),
+        choices: &[c("40%", 0.4), c("60%", 0.6), c("80%", 0.8), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_LOOK_STREET"),
+    },
+    Setting {
+        key: "shade_roof",
+        page: Page::Picture,
+        label: "Shade: under a roof",
+        about: "Part of the street's light rooms, garages and tunnels get, in place of the Shade option's (v11 20%, middle 15%, contrast 10%).",
+        target: Target::ShadePart(1),
+        choices: &[c("0%", 0.0), c("5%", 0.05), c("10%", 0.1), c("15%", 0.15), c("20%", 0.2)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_LOOK_ROOF"),
+    },
+    Setting {
+        key: "shade_crease",
+        page: Page::Picture,
+        label: "Shade: creases",
+        about: "Light left in corners and creases, in place of the Shade option's (v11 40%, middle 30%, contrast 20%).",
+        target: Target::ShadePart(2),
+        choices: &[c("10%", 0.1), c("20%", 0.2), c("30%", 0.3), c("40%", 0.4)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_LOOK_CREASE"),
     },
     Setting {
         key: "scaling_mode",

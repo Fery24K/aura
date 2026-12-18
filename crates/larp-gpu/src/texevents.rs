@@ -1359,9 +1359,9 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 const SPARES: usize = 2;
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
-/// AURA: not two seconds. Three of the five longest freezes of v10's session (2.6 to 3.8 s) held a
-/// wait for the recording of a list of 2.02 to 2.21 s: this wait run out, then an arena made in
-/// some twenty milliseconds. One too many is kept as a spare or let go.
+/// AURA: not two seconds, so that another's slow creation holds this thread no longer than it takes
+/// to see it. It is not what froze v10 for 2 s, as v11 took it for: v11's session had the same
+/// freeze and no line of this wait running out. One arena too many is kept as a spare or let go.
 const ARENA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a cut short of arena room does ([`upload_then`]).

@@ -393,9 +393,134 @@ fn tune() -> Tune {
     static TUNE: OnceLock<Tune> = OnceLock::new();
     *TUNE.get_or_init(|| {
         let tune = Tune::read(|name| std::env::var(name).ok());
-        tracing::info!(estimator = ?estimator(), night_floor = far_light_share(), ?tune, "indirect light: what it starts with (the numbers are the stabilized estimator's)");
+        tracing::info!(
+            estimator = ?estimator(), night_floor = far_light_share(), ?tune,
+            street_rule = if street_on(estimator()) { "v12" } else { "v11" }, street = ?street(),
+            preset = LOOKS[LOOK.load(AtomicOrdering::Relaxed) as usize % LOOKS.len()].0, look = ?look(), feedback = ?once(),
+            "indirect light: what it starts with (the numbers are the stabilized estimator's)"
+        );
         tune
     })
+}
+
+/// AURA: how the street's light ([`SOURCE`], `mean`) follows what is far away, from the environment.
+/// Only with [`Estimator::Stabilized`]: the others keep v11's, as `LARP_AMBIENT_STREET=v11` does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Street {
+    /// `LARP_AMBIENT_STREET_BACK`, 0 to 0.9 (unset: 0.25; 0: none): the part of the street's light that
+    /// the far cells send back. Measured: 1.2 of 5.2 under a black sky.
+    back: f32,
+    /// `LARP_AMBIENT_STREET_TOP`, 0.5 to 1 (unset: 0.75): the part of the far cells counted in full.
+    top: f32,
+    /// `LARP_AMBIENT_STREET_UP` and `_DOWN`, in EV a second (unset: 0.5 and 0.12; v11 fell at 0.1). Slow
+    /// down, as a shaded front by day is dark too, and the shade there kept its light.
+    up: f32,
+    down: f32,
+    /// `LARP_AMBIENT_STREET_LEAP`, in EV a second (unset: 8; 0: never): at another hour.
+    leap: f32,
+    /// `LARP_AMBIENT_SKY_CAP`, in EV (unset: 0, none): no more than this over the sky in view.
+    /// Off: the sky's light in this image is not known yet (the log's `sky=` says it).
+    sky_cap: f32,
+}
+
+impl Street {
+    fn read(get: impl Fn(&str) -> Option<String>) -> Self {
+        let number = |name: &str, default: f32, least: f32, most: f32| {
+            get(name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default).clamp(least, most)
+        };
+        Self {
+            back: number("LARP_AMBIENT_STREET_BACK", 0.25, 0.0, 0.9),
+            top: number("LARP_AMBIENT_STREET_TOP", 0.75, 0.5, 1.0),
+            up: number("LARP_AMBIENT_STREET_UP", 0.5, 0.01, 30.0),
+            down: number("LARP_AMBIENT_STREET_DOWN", 0.12, 0.01, 30.0),
+            leap: number("LARP_AMBIENT_STREET_LEAP", 8.0, 0.0, 60.0),
+            sky_cap: number("LARP_AMBIENT_SKY_CAP", 0.0, 0.0, 16.0),
+        }
+    }
+
+    /// The root constants from [`STREET_AT`] on, for a frame `dt` seconds after the last.
+    fn words(self, dt: f32, outdoors: Option<f32>) -> [u32; 8] {
+        let dt = dt.clamp(0.0, 0.25);
+        // (`top` just under one: all of them is the last bin with any.)
+        [self.back, self.top.min(0.9999), self.up * dt, self.down * dt, self.leap * dt, dt, self.sky_cap, outdoors.unwrap_or(0.0)]
+            .map(f32::to_bits)
+    }
+}
+
+fn street() -> Street {
+    static STREET: OnceLock<Street> = OnceLock::new();
+    *STREET.get_or_init(|| Street::read(|name| std::env::var(name).ok()))
+}
+
+/// The menu's choice: the street's light as v11 had it.
+static STREET_V11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The menu's choice for the street's light ([`Street`]): 1 new, 0 v11's (`None`: new).
+pub fn ask_street(choice: Option<u32>) {
+    let old = choice == Some(0);
+    if STREET_V11.swap(old, AtomicOrdering::Relaxed) != old {
+        tracing::info!(rule = if old { "v11" } else { "v12" }, "indirect light: how the street's light moves is changed");
+    }
+}
+
+/// Whether `kind` moves the street's light by [`Street`].
+fn street_on(kind: Estimator) -> bool {
+    matches!(kind, Estimator::Stabilized | Estimator::Off) && !STREET_V11.load(AtomicOrdering::Relaxed)
+}
+
+/// AURA: how much light the shade gets that nothing in view gives it (F10 > Picture > Shade), live.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Look {
+    /// The parts of the street's light in its shade and under a roof.
+    street: f32,
+    covered: f32,
+    /// The darkest a crease gets.
+    crease: f32,
+    /// Under a roof, the most of the street's light as a multiple of the room's own (0: no bound), but
+    /// never under half of what it would be ([`ROOM_LEAST`]).
+    by_room: f32,
+}
+
+/// As in [`SOURCE`], for the log.
+const ROOM_LEAST: f32 = 0.5;
+
+/// v11's, one between, and one nearer the console's picture (dark parts ten times under the lit
+/// ones in a street at night, not five).
+const LOOKS: [(&str, Look); 3] = [
+    ("v11", Look { street: 1.0, covered: 0.2, crease: 0.4, by_room: 0.0 }),
+    ("middle", Look { street: 0.8, covered: 0.15, crease: 0.3, by_room: 0.0 }),
+    ("contrast", Look { street: 0.6, covered: 0.1, crease: 0.2, by_room: 1.0 }),
+];
+
+/// The menu's choices: the look, then its parts where they are set apart (NaN: the look's).
+static LOOK: AtomicU32 = AtomicU32::new(0);
+static LOOK_PARTS: [AtomicU32; 3] = [const { AtomicU32::new(f32::NAN.to_bits()) }; 3];
+
+/// The menu's choice of a look, by its place in [`LOOKS`] (`None`: v11's).
+pub fn ask_look(choice: Option<u32>) {
+    let choice = choice.filter(|c| (*c as usize) < LOOKS.len()).unwrap_or(0);
+    if LOOK.swap(choice, AtomicOrdering::Relaxed) != choice {
+        tracing::info!(preset = LOOKS[choice as usize].0, look = ?look(), "indirect light: the shade's look is changed");
+    }
+}
+
+/// The menu's choice for a `part` of it: 0 the street's share, 1 under a roof, 2 the creases'.
+pub fn ask_look_part(part: usize, value: Option<f32>) {
+    let value = value.filter(|v| v.is_finite()).map_or(f32::NAN, |v| v.clamp(0.0, 1.0)).to_bits();
+    if LOOK_PARTS[part].swap(value, AtomicOrdering::Relaxed) != value {
+        tracing::info!(look = ?look(), "indirect light: a part of the shade's look is changed");
+    }
+}
+
+fn look() -> Look {
+    let part = |n: usize, or: f32| Some(f32::from_bits(LOOK_PARTS[n].load(AtomicOrdering::Relaxed))).filter(|v| v.is_finite()).unwrap_or(or);
+    let of = LOOKS[LOOK.load(AtomicOrdering::Relaxed) as usize % LOOKS.len()].1;
+    Look { street: part(0, of.street), covered: part(1, of.covered), crease: part(2, of.crease), by_room: of.by_room }
+}
+
+/// The bound of [`Look::by_room`] by how far `outdoors` the camera is: gone in a street.
+fn by_room(of: f32, outdoors: Option<f32>) -> f32 {
+    if of > 0.0 { of / (1.0 - outdoors.unwrap_or(0.0)).max(1e-3) } else { 0.0 }
 }
 
 /// The step of `dt` seconds towards a value reached by two thirds in `tau`: the same after the same
@@ -408,7 +533,7 @@ fn step_of(dt: f32, tau: f32) -> f32 {
 /// `turn`th. After a second without one (a loading screen, the title in the background) the light
 /// begins afresh.
 fn estimator_words(kind: Estimator, tune: Tune, dt: f32, turn: u32) -> [u32; 8] {
-    let afresh = u32::from(dt > 1.0) << 3;
+    let afresh = u32::from(dt > 1.0) << 3 | u32::from(street_on(kind)) << 6;
     let dt = dt.clamp(0.0, 0.25);
     // Opposite corners first, so that two frames see most of a place of two by two.
     let turn = [0, 3, 1, 2][turn as usize % 4] << 4;
@@ -629,16 +754,15 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// and one close to the eye is much of its own surroundings: it glowed orange in tunnels.
 /// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and under
 /// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
-/// AURA: under a roof a fifth of the street's light ([`COVERED`]): a garage, a lane under a
+/// AURA: under a roof a fifth of the street's light ([`Look::covered`]): a garage, a lane under a
 /// building or a bridge by day takes the street's light through its openings, and with the floor
 /// alone (and the haze held, larp-shader's `by_hash`) it was black. It is the street's, so none by
 /// night; and the sun's own light and shadows are not this.
-fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
+/// How much of the street's light there is in its shade and under a roof is the `look`'s.
+fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool, look: Look) -> (f32, f32, f32, f32, f32) {
     let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
-    (sky * (COVERED + (1.0 - COVERED) * out * out), floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
+    (sky * (look.covered + (look.street - look.covered) * out * out), floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
 }
-
-const COVERED: f32 = 0.2;
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
 /// Under an open sky the light of the sky alone is about what sunlit ground sends back.
@@ -687,7 +811,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=34, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -708,6 +832,14 @@ cbuffer Set : register(b0) {
     // cell, of the place's light up and down and of its colour, and how far off it may be
     float hold_by; float rim; uint mode; float fresh;
     float rise; float sink_by; float tint; float slack;
+    // AURA: the street's light ([`Street`]): the share of our own light taken off what comes back of
+    // it, the part of the far cells that counts in full, the steps of this frame up, down and at a
+    // change of hour (EV), its seconds, the sky's cap (EV over it, 0 none) and how open the place is.
+    // Then the darkest a crease gets and the most of the street's light under a roof, as a multiple
+    // of the room's (0 no bound): [`Look`]
+    float back; float top; float up; float down;
+    float leap; float seconds; float sky_cap; float open_sky;
+    float crease; float by_room;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -721,6 +853,19 @@ Texture2D<float> depth : register(t0);
 #define HELD (OUTDOORS + 1)
 #define STATS (OUTDOORS + 2)
 #define SPOILT (OUTDOORS + 3)
+// AURA: for the log, and WATCH kept for the next frame. The street's light as the far cells give it,
+// what it goes to, what it is, and their part of the picture;
+#define STREET (OUTDOORS + 4)
+// the sky's light, its part of the picture, the part of it that is not black, our own in the far cells;
+#define SKY (OUTDOORS + 5)
+// seconds it has been another hour, hours changed, whether the sky was ever lit, seconds under a roof;
+#define WATCH (OUTDOORS + 6)
+// the title's own indirect light and ours over the picture, how far off the street's light is (EV),
+// the light of the middle cell of the picture;
+#define OWN (OUTDOORS + 7)
+// what moves the street's light: 0 nothing (too little is far away), 1 by the second, 2 another hour,
+// 3 held under a roof, 4 v11's rule.
+#define RULE (OUTDOORS + 8)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -733,6 +878,9 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #ifndef EDGE
 #define EDGE 0.0
 #endif
+// AURA: never under this of it ([`ROOM_LEAST`]): the room's own light has this light in it, and
+// bounded by itself alone it went down with each pass to none.
+#define ROOM_LEAST 0.5
 // AURA: no number, or past all of them. By its bits: the compiler may take `isnan` for false.
 bool bad(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u); }
 
@@ -800,6 +948,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
 groupshared float4 lane[LANES];
 groupshared float4 lane_far[LANES];
 groupshared uint bins[BINS];
+groupshared uint bins_far[BINS];
+groupshared float4 lane_sky[LANES];
+groupshared float4 lane_own[LANES];
+groupshared float3 lane_held[LANES];
+uint bin_of(float l) { return uint(clamp((log2(max(l, 1e-9)) + 11.0) * 4.0, 0.0, BINS - 1.0)); }
 float level_of(uint bin) { return exp2((float(bin) + 0.5) / 4.0 - 11.0); }
 // So that black has a logarithm. Under a twentieth of a dim room's mean.
 #define DARK 0.0005
@@ -807,25 +960,57 @@ float level_of(uint bin) { return exp2((float(bin) + 0.5) / 4.0 - 11.0); }
 [numthreads(LANES, 1, 1)]
 void mean(uint thread : SV_GroupIndex) {
     bool steady = (mode & 4u) != 0;
-    if (thread < BINS) bins[thread] = 0;
+    if (thread < BINS) { bins[thread] = 0; bins_far[thread] = 0; }
     GroupMemoryBarrierWithGroupSync();
-    float4 mine = 0, mine_far = 0;
+    float4 mine = 0, mine_far = 0, mine_sky = 0, mine_own = 0;
     for (uint i = thread; i < CELLS; i += LANES) {
         float4 c = cells[i];
         float weight = steady ? c.a : 1.0;
         mine += float4(c.rgb * weight, weight);
-        uint bin = uint(clamp((log2(max(dot(c.rgb, LUMA), 1e-9)) + 11.0) * 4.0, 0.0, BINS - 1.0));
+        uint bin = bin_of(dot(c.rgb, LUMA));
         InterlockedAdd(bins[bin], uint(weight * 256.0 + 0.5));
-        if (cells[CELLS + 1 + i].z > 40.0 && any(c.rgb > 0.0)) mine_far += float4(c.rgb, 1.0);
+        float away = cells[CELLS + 1 + i].z;
+        bool distant_cell = away > 40.0 && any(c.rgb > 0.0);
+        // What `raise` noted in its middle: our own light (rgb), and one and the title's.
+        float4 share = cells[SHARES + i * 25 + 12];
+        if (back > 0.0 && share.w >= 1.0) mine_own += float4(share.w - 1.0, dot(share.rgb, LUMA), distant_cell ? dot(share.rgb, LUMA) : 0.0, 1.0);
+        if (away >= 999.0) mine_sky += float4(dot(c.rgb, LUMA), any(c.rgb > 0.0), 0.0, 1.0);
+        if (distant_cell) {
+            mine_far += float4(c.rgb, 1.0);
+            InterlockedAdd(bins_far[bin], 1);
+        }
     }
     lane[thread] = mine;
     lane_far[thread] = mine_far;
+    lane_sky[thread] = mine_sky;
+    lane_own[thread] = mine_own;
+    GroupMemoryBarrierWithGroupSync();
+    // AURA: the far cells again, none brighter than what `top` of them are under, or than eight times
+    // their middle: a front lit up at a crossing is a few of them and a hundred times the road.
+    uint of_all = 0, upto = 0, half_at = BINS, top_at = BINS;
+    for (uint b = 0; b < BINS; b++) of_all += bins_far[b];
+    for (uint e = 0; e < BINS; e++) {
+        upto += bins_far[e];
+        if (half_at == BINS && upto * 2 >= of_all) half_at = e;
+        if (top_at == BINS && float(upto) >= top * float(of_all)) top_at = e;
+    }
+    float brightest = max(level_of(min(top_at, BINS - 1)), 8.0 * level_of(min(half_at, BINS - 1)));
+    float3 mine_held = 0;
+    for (uint g = thread; g < CELLS; g += LANES) {
+        float3 c = cells[g].rgb;
+        if (cells[CELLS + 1 + g].z > 40.0 && any(c > 0.0)) mine_held += c * min(1.0, brightest / max(dot(c, LUMA), 1e-9));
+    }
+    lane_held[thread] = mine_held;
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0) return;
-    float4 sum = 0, distant = 0;
+    float4 sum = 0, distant = 0, sky = 0, own = 0;
+    float3 trimmed = 0;
     for (uint k = 0; k < LANES; k++) {
         sum += lane[k];
         distant += lane_far[k];
+        sky += lane_sky[k];
+        own += lane_own[k];
+        trimmed += lane_held[k];
     }
     float3 now = sum.rgb / max(sum.w, 1e-6);
     float4 was = cells[CELLS];
@@ -883,8 +1068,84 @@ void mean(uint thread : SV_GroupIndex) {
     cells[HELD] = held;
     cells[STATS] = float4(has, dot(was.rgb, LUMA), clipped, cells[STATS].w + cells[SPOILT].x);
     cells[SPOILT] = 0.0;
+    bool enough = distant.w >= CELLS / 50;
+    float4 street = cells[OUTDOORS];
+    bool known = street.a > 0.0 && !bad(street.rgb);
+    float is = known ? dot(street.rgb, LUMA) : 0.0;
+    float raw = dot(distant.rgb, LUMA) / max(distant.w, 1.0);
+    float sky_luma = sky.x / max(sky.w, 1.0), sky_part = sky.w / CELLS;
+    // Our own light in the far cells, as far as it can be the street's that `raise` put there.
+    float ours = min(own.z / max(distant.w, 1.0), is * sky_share);
+    float4 watch = bad(cells[WATCH].xyz) || bad(cells[WATCH].www) ? 0.0 : cells[WATCH];
+    if (sky.y > 0.5 * sky.w && sky.w > 0.0) watch.z = 1.0;
+    float goes_to = raw, gap = 0.0, rule = (mode & 64u) != 0 ? 0.0 : 4.0;
+    bool roof = (chroma_scrub & 2u) != 0;
+    // A quarter of a minute under a roof, or a loading screen, is long enough for the hour to have
+    // changed unseen (a bed): for six seconds after it the street's light is in doubt.
+    if ((mode & 8u) != 0 || (roof && watch.w >= 15.0)) watch.w = 21.0;
+    else watch.w = roof ? watch.w + seconds : max(watch.w - seconds, 0.0);
+    bool doubt = watch.w >= 15.0;
+    // AURA ([`Street`]): asked for (bit 6), the street's light goes up and down in EV a second and not by
+    // what the far cells send back of it: at night, after sleeping from the day, they sent out nothing
+    // but that, a quarter of it, and it stayed for a minute, each pass feeding the next.
+    if ((mode & 64u) != 0 && enough) {
+        float3 held_to = trimmed / distant.w;
+        float lit = dot(held_to, LUMA);
+        // `back` of ours is taken off, where ours is more than they send out: while it falls only, so
+        // that it comes to rest where it did (a day's light is the same) and never under it.
+        goes_to = ours > lit ? max(lit - back * ours, 0.0) / (1.0 - back) : lit;
+        float at_least = ours > raw ? max(raw - back * ours, 0.0) / (1.0 - back) : raw;
+        bool seen_sky = sky_part >= 0.03;
+        if (sky_cap > 0.0 && seen_sky && watch.z > 0.0) goes_to = min(goes_to, sky_luma * exp2(sky_cap));
+        // Met under a roof it is a guess, and the first sight of a street takes its place.
+        if (!known || (street.a < 1.0 && !roof)) {
+            street = float4(held_to * (goes_to / max(lit, 1e-9)), roof ? 0.5 : 1.0);
+            watch.x = 0.0;
+        } else if (roof) {
+            // What is far from under one is a tunnel, or the light at its end: the street's stays.
+            rule = 3.0;
+            watch.x = 0.0;
+        } else {
+            float from = log2(is + DARK), to = log2(goes_to + DARK);
+            gap = to > from ? to - from : min(log2(at_least + DARK) - from, 0.0);
+            // What the sky says, where this image has it at all: black, or as bright as a day's.
+            bool night = seen_sky && watch.z > 0.0 && sky_luma < is / 8.0;
+            bool bright = seen_sky && watch.z > 0.0 && sky_luma > max(is, goes_to) / 8.0;
+            // Another hour, for half a second: down, in doubt or under a black sky, as soon as it is half
+            // an EV or one off (a pale street sends back half of our light and is never far off), and without
+            // either only very far off with a sky in view: a ramp, a bridge and a shaded front by day are
+            // dark too. Up, under a bright sky or in doubt: not for a lit front at night, however large.
+            bool hour = open_sky >= 0.35 && (gap < 0.0
+                ? !bright && gap <= (doubt ? -0.5 : night ? -1.0 : seen_sky ? -5.0 : -1e9)
+                : !night && gap >= 4.0 && (bright || doubt));
+            bool going = watch.x >= 0.5;
+            if (!going) watch.x = hour ? watch.x + seconds : max(watch.x - seconds, 0.0);
+            // (Half of the wait is left: what is far still shows the light of a tenth of a second ago, and
+            // where it sends much of it back one leap ends short.)
+            if (going && abs(to - from) < 0.5) { watch.x = 0.25; watch.y += 1.0; }
+            going = watch.x >= 0.5 && leap > 0.0;
+            // Under a sky seen to be black it falls four times as fast: a lit crossing left behind.
+            // (Without a doubt it leaps the slower the less it is off: a street left is no blink.)
+            float by = going ? leap * (doubt ? 1.0 : clamp(abs(gap) / 4.0, 0.125, 1.0)) : to > from ? up : night ? 4.0 * down : down;
+            float now_at = to > from ? min(from + by, to) : max(from - by, to);
+            // Its colour goes as the place's does, and on black there is none to take.
+            float3 hue = is > 1e-6 ? street.rgb / is : 1.0;
+            if (lit > 1e-5) hue = lerp(hue, held_to / lit, going ? 0.5 : tint);
+            street.rgb = max(exp2(now_at) - DARK, 0.0) * hue;
+            rule = going ? 2.0 : 1.0;
+        }
+        cells[OUTDOORS] = street;
+    }
+    cells[STREET] = float4(raw, goes_to, known || enough ? dot(street.rgb, LUMA) : 0.0, distant.w / CELLS);
+    cells[SKY] = float4(sky_luma, sky_part, sky.y / max(sky.w, 1.0), ours);
+    cells[WATCH] = watch;
+    cells[RULE] = float4(rule, 0.0, 0.0, 0.0);
+    uint in_all = 0, so_far = 0, middle = 0;
+    for (uint q = 0; q < BINS; q++) in_all += bins[q];
+    for (; middle < BINS - 1; middle++) { so_far += bins[middle]; if (so_far * 2 >= in_all) break; }
+    cells[OWN] = float4(own.xy / max(own.w, 1.0), gap, level_of(middle));
     // Facing a wall there is none: what was seen last stays.
-    if (distant.w >= CELLS / 50) {
+    if ((mode & 64u) == 0 && enough) {
         // It falls slowly (about 13 s): turned from a sunlit street to a shaded front, the shade
         // lost its light within a second, and the title's exposure opened on the dark picture
         // until windows and figures were white. AURA: however far it falls. A drop of over 30
@@ -1188,7 +1449,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         // Never shut: a crease is darker, not black.
-        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.4);
+        open = max(saturate(1.0 - strength * 2.0 * sum / N), crease);
     }
     float3 found;
     if (constant > 0.0) {
@@ -1226,7 +1487,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, hold_by) * level * open;
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
-    found = max(found, max(cells[OUTDOORS].rgb * sky_share, lowest) * open);
+    float3 street = cells[OUTDOORS].rgb * sky_share;
+    if (by_room > 0.0) street *= clamp(by_room * dot(cells[CELLS].rgb, LUMA) / max(dot(street, LUMA), 1e-9), ROOM_LEAST, 1.0);
+    found = max(found, max(street, lowest) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -1251,14 +1514,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
+    float title = has;
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
-    if (once != 0.0) {
+    if (once != 0.0 || back > 0.0) {
         // At the places the next keep reads, the share of the light that is
         // the title's own (`once > 0`), or the indirect light the stand-in
-        // added (`once < 0`, `w = 1` written).
+        // added (AURA: else; in `w` one and the title's own, for the log).
         float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
         uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
@@ -1270,7 +1534,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
                 cells[slot] = float4(share, 1.0, 0.0, 0.0);
             } else {
                 // The sky gets none of it.
-                cells[slot] = float4(c.z >= 999.0 ? 0.0 : max(now - was, 0.0), 1.0);
+                cells[slot] = float4(c.z >= 999.0 ? 0.0 : max(now - was, 0.0), 1.0 + title);
             }
         }
     }
@@ -1280,17 +1544,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 24;
+const WORDS: usize = 34;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 const SKY_SHARE: usize = 14;
 const LOWEST: usize = 15;
 const HOLD_BY: usize = 16;
+const STREET_AT: usize = 24;
+const LOOK_AT: usize = 32;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-// The last three: `HELD`, `STATS` and `SPOILT` in the shaders.
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + 3) * 16;
+// The last eight: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN` and `RULE` in the shaders.
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + KEPT) * 16;
+const KEPT: u64 = 8;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1786,7 +2053,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors), far_light]) {
         *to = v.to_bits();
     }
-    words[HOLD_BY..].copy_from_slice(&estimator_words(estimator(), tune(), 0.0, 0));
+    words[HOLD_BY..STREET_AT].copy_from_slice(&estimator_words(estimator(), tune(), 0.0, 0));
     bound_pass(list, pass, bound, views, words);
     true
 }
@@ -1812,25 +2079,31 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
     }
 }
 
-/// AURA: a line a second of the title's exposure and the picture's mean light, to tell a jump of the
-/// one from a jump of the other. `PS_CalculateExposure` writes a texel of the exposure, its EV now
-/// and the EV it goes to; the mean is the keep's, before its smoothing is done with.
+/// AURA: a line a second of the title's exposure, the picture's light and the street's, and one when
+/// the light jumps, to tell which of them did. `PS_CalculateExposure` writes a texel of the exposure,
+/// its EV now and the EV it goes to; the rest is what `mean` keeps ([`KEPT`]).
 pub(crate) mod exposure {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
 
     /// `PS_CalculateExposure`'s hash.
     pub(crate) const PROGRAM: &str = "00fae01469d3945d";
-    /// Where the copy of `HELD` and `STATS` lies behind the texel's row, and where they are in the cells.
-    const MEAN_AT: u64 = 256;
+    /// Copies of the light's numbers lie behind the texel's row, one a frame in turn, each read when
+    /// its turn comes again: by then the card is done with it, and nothing waits.
+    const TURNS: u64 = 8;
+    const KEPT_AT: u64 = 256;
+    const KEPT_BYTES: u64 = KEPT * 16;
+    /// `HELD` in the cells.
     const HELD_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 
-    /// Copies of each are wanted for the next line.
+    /// A copy of the texel is wanted for the next line.
     static TEXEL: AtomicBool = AtomicBool::new(false);
-    static MEAN: AtomicBool = AtomicBool::new(false);
-    /// Texels copied so far, and the draws of the program whose target was not as expected.
+    /// Texels copied so far, the draws of the program whose target was not as expected, and
+    /// whether the last was of half floats.
     static COPIED: AtomicU32 = AtomicU32::new(0);
     static REFUSED: AtomicU32 = AtomicU32::new(0);
+    static HALVES: AtomicBool = AtomicBool::new(false);
 
     struct Back(ID3D12Resource, *const u8);
     // SAFETY: a free-threaded object and its mapping, which lives as long.
@@ -1841,7 +2114,7 @@ pub(crate) mod exposure {
     fn back() -> Option<&'static Back> {
         static BACK: OnceLock<Option<Back>> = OnceLock::new();
         BACK.get_or_init(|| {
-            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, MEAN_AT + 32)?;
+            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, KEPT_AT + TURNS * KEPT_BYTES)?;
             let mut at = std::ptr::null_mut();
             // SAFETY: a read-back buffer may stay mapped.
             unsafe { buffer.Map(0, None, Some(&mut at)) }.ok()?;
@@ -1856,18 +2129,19 @@ pub(crate) mod exposure {
         TEXEL.load(Relaxed)
     }
 
-    /// After the exposure's draw ([`PROGRAM`]) into `target`, a texel of four half floats.
+    /// After the exposure's draw ([`PROGRAM`]) into `target`, a texel of four floats (whole ones in
+    /// this title; v11 took it for half ones and read none).
     pub(crate) fn note_texel(list: &HostList, target: &ID3D12Resource) {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { target.GetDesc() };
-        if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.SampleDesc.Count != 1 {
+        if ![DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT].contains(&desc.Format) || desc.SampleDesc.Count != 1 {
             if REFUSED.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(format = desc.Format.0, samples = desc.SampleDesc.Count, "exposure: its target is not four half floats, not read");
+                tracing::warn!(format = desc.Format.0, samples = desc.SampleDesc.Count, "exposure: its target is not four floats, not read");
             }
             return;
         }
         let Some(back) = back().filter(|_| TEXEL.swap(false, Relaxed)) else { return };
+        HALVES.store(desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, Relaxed);
         let [there, home] = crate::barriers::from_target(target);
         crate::barriers::record_textures(&list.list, &[there]);
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1894,54 +2168,137 @@ pub(crate) mod exposure {
         COPIED.fetch_add(1, Relaxed);
     }
 
+    /// The texel's four floats from its bytes.
+    pub(super) fn texel_of(words: [u32; 4], halves: bool) -> [f32; 4] {
+        if !halves {
+            return words.map(f32::from_bits);
+        }
+        std::array::from_fn(|n| crate::primitive::half_to_f32((words[n / 2] >> (16 * (n % 2))) as u16))
+    }
+
     /// The EV now and the EV it goes to of a texel, if they can be those of an exposure.
-    pub(super) fn evs(texel: [u16; 4]) -> Option<(f32, f32)> {
-        let [scale, now, target, _] = texel.map(crate::primitive::half_to_f32);
+    pub(super) fn evs([scale, now, target, _]: [f32; 4]) -> Option<(f32, f32)> {
         let sound = [scale, now, target].iter().all(|v| v.is_finite()) && now.abs() <= 32.0 && target.abs() <= 32.0;
         // Its first channel is two to the EV now; nothing but the program's own texel keeps to that.
         (sound && scale > 0.0 && (scale.log2() - now).abs() < 0.1).then_some((now, target))
     }
 
-    /// After the keep made the mean: once a second the last line's numbers are said and the next
-    /// ones asked for. (A second old, so the card is done with them; mid-freeze they may repeat.)
-    pub(super) fn note_mean(list: &HostList, cells: &ID3D12Resource) {
-        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-        {
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ago) = last.map(|t| t.elapsed().as_secs_f32()).filter(|s| *s < 1.0) {
-                // Its draw comes once a frame: past some frames every draw would be looked at for nothing.
-                if ago > 0.25 {
-                    TEXEL.store(false, Relaxed);
-                }
-                return;
+    /// What `mean` keeps of a frame: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN`, `RULE`.
+    pub(super) type Kept = [[f32; 4]; KEPT as usize];
+
+    /// What a jump is told from: the light in view, that of the middle of the picture, the title's own
+    /// indirect light, ours, and the exposure's EV (NaN: not read).
+    pub(super) type Seen = [f32; 5];
+
+    /// Those of the last frames, to tell a jump: of the light by 1.5 EV, or of the exposure by one,
+    /// within a third of a second, said at most once in two seconds, and counted.
+    #[derive(Default)]
+    pub(super) struct Jumps {
+        last: std::collections::VecDeque<(f32, Seen)>,
+        quiet_until: f32,
+        pub(super) count: u32,
+    }
+
+    impl Jumps {
+        /// What they were before, if `now`, at `at` seconds, is a jump.
+        pub(super) fn next(&mut self, at: f32, now: Seen) -> Option<Seen> {
+            while self.last.front().is_some_and(|f| at - f.0 > 0.34) {
+                self.last.pop_front();
             }
-            let first = last.replace(std::time::Instant::now()).is_none();
-            if !first && let Some(back) = back() {
-                // SAFETY: inside the mapped buffer, aligned; the card writes whole numbers.
-                let (texel, [held, stats]) = unsafe {
-                    (back.1.cast::<[u16; 4]>().read_volatile(), back.1.add(MEAN_AT as usize).cast::<[[f32; 4]; 2]>().read_volatile())
-                };
-                let exposure = match (COPIED.load(Relaxed), REFUSED.load(Relaxed), evs(texel)) {
+            let far = |n: usize, was: &Seen| ((now[n] + 0.002) / (was[n] + 0.002)).log2().abs() >= 1.5;
+            let was = self.last.iter().map(|f| f.1).find(|w| far(0, w) || far(1, w) || (now[4] - w[4]).abs() >= 1.0);
+            self.last.push_back((at, now));
+            let was = was.filter(|_| at >= self.quiet_until)?;
+            self.quiet_until = at + 2.0;
+            self.count += 1;
+            Some(was)
+        }
+    }
+
+    struct Line {
+        began: std::time::Instant,
+        said: f32,
+        asked: f32,
+        frames: u32,
+        copied: u32,
+        turn: u64,
+        jumps: Jumps,
+        exposure: String,
+    }
+
+    /// After `mean`, once a frame: its numbers are copied for later, those of some frames ago looked
+    /// at for a jump, and once a second said.
+    pub(super) fn note_mean(list: &HostList, cells: &ID3D12Resource) {
+        static LINE: Mutex<Option<Line>> = Mutex::new(None);
+        let Some(back) = back() else { return };
+        let turn = {
+            let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+            let line = line.get_or_insert_with(|| Line {
+                began: std::time::Instant::now(), said: 0.0, asked: 0.0, frames: 0, copied: 0, turn: 0, jumps: Jumps::default(), exposure: String::new(),
+            });
+            let at = line.began.elapsed().as_secs_f32();
+            let slot = KEPT_AT + line.turn % TURNS * KEPT_BYTES;
+            // SAFETY: inside the mapped buffer, aligned; the card writes whole numbers.
+            let kept = unsafe { back.1.add(slot as usize).cast::<Kept>().read_volatile() };
+            let [held, [seen, level, clipped, spoilt], _, [raw, goes_to, street_now, far], [sky_luma, sky_part, sky_lit, ours], [_, hours, _, roofed], [title, added, gap, middle], [rule, ..]] = kept;
+            // SAFETY: as above. (A copy under way may tear it: then it is none, by `evs`.)
+            let texel = texel_of(unsafe { back.1.cast::<[u32; 4]>().read_volatile() }, HALVES.load(Relaxed));
+            let ev = evs(texel).filter(|_| COPIED.load(Relaxed) > 0).map_or(f32::NAN, |e| e.0);
+            line.frames += 1;
+            let outdoors = crate::rtproxy::outdoors();
+            if line.turn >= TURNS && let Some(was) = line.jumps.next(at, [seen, middle, title, added, ev]) {
+                tracing::info!(
+                    "light_jump #{}: seen {:.4} -> {seen:.4} | middle {:.4} -> {middle:.4} | title_indirect {:.4} -> {title:.4} | ours {:.4} -> {added:.4} | exposure {:.2} -> {ev:.2} EV | street={street_now:.4} outdoors={:.2}",
+                    line.jumps.count, was[0], was[1], was[2], was[3], was[4], outdoors.unwrap_or(-1.0)
+                );
+            }
+            let ago = at - line.said;
+            if ago >= 1.0 {
+                let (copied, refused) = (COPIED.load(Relaxed), REFUSED.load(Relaxed));
+                line.exposure = match (copied, refused, evs(texel)) {
                     (0, 0, _) => "not read (its draw was not met)".to_owned(),
                     (0, n, _) => format!("not read ({n} draws into another kind of target)"),
-                    (_, _, Some((now, target))) => format!("exp_curr={now:.2} exp_target={target:.2} EV"),
-                    (_, _, None) => format!("not valid (raw {texel:04x?})"),
+                    (_, _, Some((now, target))) => format!("exp_curr={now:.2} exp_target={target:.2} EV{}", if copied == line.copied { " (old)" } else { "" }),
+                    (_, _, None) => format!("not valid (raw {texel:?})"),
                 };
-                let outdoors = crate::rtproxy::outdoors();
-                let [seen, level, clipped, spoilt] = stats;
+                line.copied = copied;
+                let look = look();
+                let (street_share, room_floor, ..) = by_place(outdoors, floor(), sky(), 1.0, true, look);
+                let bound = match by_room(look.by_room, outdoors) {
+                    of if of > 0.0 => (of * level / (street_now * street_share).max(1e-9)).clamp(ROOM_LEAST, 1.0),
+                    _ => 1.0,
+                };
                 tracing::info!(
-                    "exposure: {exposure} | light: {:?} seen={seen:.4} avg_luma={level:.4} held_back={:.0}% filled={:.4} bad_frames={spoilt:.0} under_roof={} outdoors={:.2}",
+                    "exposure: {} | light: {:?} seen={seen:.4} middle={middle:.4} avg_luma={level:.4} held_back={:.0}% filled={:.4} bad_frames={spoilt:.0} under_roof={} outdoors={:.2} \
+                     | street: raw={raw:.4} goes_to={goes_to:.4} now={street_now:.4} ours={ours:.4} off={gap:+.1}EV by={} hours={hours:.0} roofed={roofed:.0}s far={:.0}% \
+                     | sky={sky_luma:.4} of={:.0}% lit={:.0}% | title_indirect={title:.4} ours_added={added:.4} \
+                     | {} street_share={street_share:.2} x{bound:.2} floor={room_floor:.3} crease={:.2} | frame={:.0}ms jumps={}",
+                    line.exposure,
                     estimator(),
                     clipped * 100.0,
                     0.2126 * held[0] + 0.7152 * held[1] + 0.0722 * held[2],
                     covered(outdoors),
-                    outdoors.unwrap_or(-1.0)
+                    outdoors.unwrap_or(-1.0),
+                    ["none", "slow", "leap", "held", "v11"][(rule as usize).min(4)],
+                    far * 100.0,
+                    sky_part * 100.0,
+                    sky_lit * 100.0,
+                    LOOKS[LOOK.load(Relaxed) as usize % LOOKS.len()].0,
+                    look.crease,
+                    ago * 1000.0 / line.frames as f32,
+                    line.jumps.count,
                 );
+                (line.said, line.frames) = (at, 0);
             }
-            TEXEL.store(true, Relaxed);
-            MEAN.store(true, Relaxed);
-        }
-        let Some(back) = back().filter(|_| MEAN.swap(false, Relaxed)) else { return };
+            // Five times a second, for one frame: its draw comes once in each, and every draw is looked at.
+            let ask = at - line.asked >= 0.2;
+            if ask {
+                line.asked = at;
+            }
+            TEXEL.store(ask, Relaxed);
+            line.turn += 1;
+            line.turn - 1
+        };
         let moved = |before, after| D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -1958,7 +2315,7 @@ pub(crate) mod exposure {
         // SAFETY: an open list; the cells are in the unordered access state the pass left.
         unsafe {
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.list.CopyBufferRegion(&back.0, MEAN_AT, cells, HELD_AT, 32);
+            list.list.CopyBufferRegion(&back.0, KEPT_AT + turn % TURNS * KEPT_BYTES, cells, HELD_AT, KEPT_BYTES);
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         }
     }
@@ -2042,15 +2399,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (0.0, 0)
     };
     words[8] = follow_of(dt).to_bits();
-    words[HOLD_BY..].copy_from_slice(&estimator_words(estimator(), tune(), dt, turn));
+    words[HOLD_BY..STREET_AT].copy_from_slice(&estimator_words(estimator(), tune(), dt, turn));
     let outdoors = crate::rtproxy::outdoors();
+    let look = look();
     let (sky_share, lowest, of_air, of_alpha, most) =
-        by_place(outdoors, floor(), sky(), most, larp_shader::soft_rt());
+        by_place(outdoors, floor(), sky(), most, larp_shader::soft_rt(), look);
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
     words[11] = once_by_place(once_word(once()), outdoors).to_bits();
+    words[STREET_AT..LOOK_AT].copy_from_slice(&street().words(dt, outdoors));
+    words[LOOK_AT..].copy_from_slice(&[look.crease, by_room(look.by_room, outdoors)].map(f32::to_bits));
+    // With the stand-in off nothing of ours is added, and what was noted last is none of this frame's.
+    // (And `once = 1` notes another thing there.)
+    if level == 0.0 || once() == OnceMode::Ratio {
+        words[STREET_AT] = 0;
+    }
+    if level == 0.0 && role != Role::Miss {
+        words[11] = 0;
+    }
     words[12] = u32::from(chroma_scrub()) | u32::from(covered(outdoors)) << 1;
     words[LEAST] = least.to_bits();
     if role == Role::Resolve {
@@ -2128,13 +2496,18 @@ mod on_a_card {
         heap: ID3D12DescriptorHeap,
         step: u64,
         picture: ID3D12Resource,
-        _depth: ID3D12Resource,
+        depth: ID3D12Resource,
         up: ID3D12Resource,
         back: ID3D12Resource,
         clock: ID3D12QueryHeap,
         /// Milliseconds of the last frame's keep, mean and gather.
         took: [f64; 3],
         turn: u32,
+        /// How open the place is, and whether the street's light is v11's.
+        outdoors: Option<f32>,
+        v11: bool,
+        /// How much of the light we put on it what is far sends back.
+        sends: f32,
     }
 
     fn resource(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, texture: bool, size: u64) -> ID3D12Resource {
@@ -2178,7 +2551,7 @@ mod on_a_card {
                 let heap: ID3D12DescriptorHeap = device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
+                        NumDescriptors: 3,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
@@ -2196,7 +2569,7 @@ mod on_a_card {
                 device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 4, NodeMask: 0 }, &mut clock).ok()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let mut rig = Self {
-                    device, queue, allocator, list, fence, done: 0, pass, heap, step: step.into(), picture, _depth: depth.clone(), up, back, clock: clock?, took: [0.0; 3], turn: 0,
+                    device, queue, allocator, list, fence, done: 0, pass, heap, step: step.into(), picture, depth: depth.clone(), up, back, clock: clock?, took: [0.0; 3], turn: 0, outdoors: None, v11: false, sends: 0.23,
                 };
                 // A room: walls about four metres away.
                 rig.fill(&depth, |x, _| [0.1 / (3.0 + 2.0 * x as f32 / W as f32), 0.0, 0.0]);
@@ -2276,7 +2649,13 @@ mod on_a_card {
                 words[at] = v.to_bits();
             }
             (words[6], words[7]) = (W as u32, H as u32);
-            words[HOLD_BY..].copy_from_slice(&estimator_words(kind, tune, dt, self.turn));
+            words[HOLD_BY..STREET_AT].copy_from_slice(&estimator_words(kind, tune, dt, self.turn));
+            if self.v11 {
+                words[HOLD_BY + 2] &= !64;
+            }
+            words[STREET_AT..LOOK_AT].copy_from_slice(&Street::read(|_| None).words(dt, self.outdoors));
+            words[SKY_SHARE] = by_place(self.outdoors, 0.03, 1.0, 1.0, true, LOOKS[0].1).0.to_bits();
+            words[12] = u32::from(covered(self.outdoors)) << 1;
             self.turn += 1;
             let l = &self.list;
             // SAFETY: an open list; live views, buffers and pipelines.
@@ -2311,6 +2690,98 @@ mod on_a_card {
             let hz = unsafe { self.queue.GetTimestampFrequency() }.unwrap() as f64;
             let ticks = self.read::<u64>(CELL_BYTES + POINT_BYTES, 4);
             self.took = std::array::from_fn(|n| ticks[n + 1].saturating_sub(ticks[n]) as f64 * 1e3 / hz);
+        }
+
+        /// The street's light now.
+        fn street(&self) -> [f32; 3] {
+            let c = self.cell(HELD - 1);
+            [c[0], c[1], c[2]]
+        }
+
+        /// What `raise` notes: our own light on all that is not the sky.
+        fn note(&mut self, ours: [f32; 3], sky: impl Fn(usize) -> bool) {
+            let mut at = std::ptr::null_mut();
+            let n = 25 * CELLS as usize;
+            // SAFETY: as in `fill`.
+            unsafe {
+                self.up.Map(0, None, Some(&mut at)).unwrap();
+                let records = std::slice::from_raw_parts_mut(at.cast::<[f32; 4]>(), n);
+                for (i, r) in records.iter_mut().enumerate() {
+                    let [a, b, c] = if sky(i / 25 / 64) { [0.0; 3] } else { ours };
+                    *r = [a, b, c, 1.0];
+                }
+                self.up.Unmap(0, None);
+                self.list.CopyBufferRegion(&self.pass.cells, (2 * CELLS + 1) * 16, &self.up, 0, n as u64 * 16);
+            }
+            self.run();
+        }
+
+        /// `seconds` in a street: the sky down to a part `sky` of the picture, of light `above`, and
+        /// under it what is 60 m away, sending out `own` (by its place, 0 to 1 across) and `sends` of the
+        /// light we put on it; `open` says how open the place is by the time. The street's light after
+        /// each frame.
+        fn stay(&mut self, seconds: f32, rate: f32, sky: f32, above: f32, own: impl Fn(f32, f32) -> [f32; 3], open: impl Fn(f32) -> f32) -> Vec<f32> {
+            let depth = self.depth.clone();
+            let until = (H as f32 * sky) as usize;
+            self.fill(&depth, |_, y| [if y < until { 0.0 } else { 0.1 / 60.0 }, 0.0, 0.0]);
+            self.run();
+            (0..(seconds * rate).round() as usize)
+                .map(|n| {
+                    let t = n as f32 / rate;
+                    self.outdoors = Some(open(t));
+                    let share = by_place(self.outdoors, 0.03, 1.0, 1.0, true, LOOKS[0].1).0;
+                    let ours = self.street().map(|c| c * share);
+                    let sends = self.sends;
+                    self.note(ours, |row| (row * H / 36 + 5) < until);
+                    self.show(|x, y| {
+                        if y < until { return [above; 3] }
+                        let own = own(x as f32 / W as f32, t);
+                        std::array::from_fn(|c| own[c] + sends * ours[c])
+                    });
+                    self.frame(Estimator::Stabilized, TUNE, 1.0 / rate);
+                    let c = self.street();
+                    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+                })
+                .collect()
+        }
+
+        /// `raise` in a street, over an image with none of the title's light: what it notes of each place.
+        fn raise(&mut self) -> Vec<[f32; 4]> {
+            let mut words = [0u32; WORDS];
+            for (at, v) in [(0, 0.8f32), (2, 1.0), (3, 0.6), (4, 0.1), (5, 0.45), (MOST, 1.0), (LEAST, 1.0), (SKY_SHARE, 1.0), (STREET_AT, 0.25), (LOOK_AT, 0.4)] {
+                words[at] = v.to_bits();
+            }
+            (words[6], words[7]) = (W as u32, H as u32);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: W as u64, Height: H as u32, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let mut light: Option<ID3D12Resource> = None;
+            let at_home = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let l = &self.list;
+            // SAFETY: plain creations, the image outlives the run; as in `frame`.
+            unsafe {
+                self.device.CreateCommittedResource(&at_home, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut light).unwrap();
+                let mut cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+                cpu.ptr += 2 * self.step as usize;
+                self.device.CreateUnorderedAccessView(light.as_ref(), None::<&ID3D12Resource>, None, cpu);
+                l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+                let table = self.heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                l.SetComputeRootSignature(&self.pass.root);
+                l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table + self.step });
+                l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table + 2 * self.step });
+                l.SetComputeRootUnorderedAccessView(3, self.pass.cells.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, self.pass.points.GetGPUVirtualAddress());
+                l.SetPipelineState(&self.pass.raise);
+                l.Dispatch(W as u32 / 8, H as u32 / 8, 1);
+            }
+            self.run();
+            // SAFETY: as in `frame`.
+            unsafe { self.list.CopyBufferRegion(&self.back, 0, &self.pass.cells, 0, CELL_BYTES) };
+            self.run();
+            self.read((2 * CELLS + 1) * 16, 25 * CELLS as usize)
         }
 
         fn read<T: Copy>(&self, from: u64, n: usize) -> Vec<T> {
@@ -2372,6 +2843,176 @@ mod on_a_card {
     }
 
     const HELD: u64 = 2 * CELLS + 1 + 25 * CELLS + 1;
+    const DAY: [f32; 3] = [4.0, 3.9, 3.6];
+    const NIGHT: [f32; 3] = [0.012, 0.011, 0.010];
+    /// Out of a door: how open the place is by the time, as [`crate::rtproxy::outdoors`] settles.
+    fn out_of_a_door(t: f32) -> f32 {
+        ((1.0 - (-t / 1.2).exp() - 0.15) / 0.35).clamp(0.0, 1.0)
+    }
+
+    /// The v11 recording: a day's street, a bed, and out into the night. What the day left was there a
+    /// minute later, fed by what the road sent back of it.
+    #[test]
+    fn the_days_light_is_gone_after_a_night_in_bed() {
+        let Some(mut rig) = Rig::new() else { return };
+        for (v11, rate) in [(true, 16.0), (false, 16.0), (false, 30.0), (false, 60.0), (false, 144.0)] {
+            rig.v11 = v11;
+            rig.poison(HELD - 1, [0.0; 4]);
+            rig.poison(HELD + 5, [0.0; 4]);
+            let day = rig.stay(3.0, 16.0, 0.3, 4.0, |_, _| DAY, |_| 1.0);
+            rig.stay(16.0, 8.0, 0.3, 0.004, |_, _| NIGHT, |_| 0.0);
+            let out = rig.stay(3.0, rate, 0.3, 0.004, |_, _| NIGHT, out_of_a_door);
+            let at = |s: f32| out[(s * rate) as usize];
+            println!("v11 {v11} at {rate}: day {:.3} | 1 s {:.3} 2 s {:.3} 2.5 s {:.3} end {:.4}", day[day.len() - 1], at(1.0), at(2.0), at(2.5), out[out.len() - 1]);
+            assert!((3.5..6.0).contains(&day[day.len() - 1]));
+            if v11 {
+                assert!(at(2.5) > 1.0, "the rig does not show the bug");
+                continue;
+            }
+            assert!(at(2.5) < 0.03, "{}", at(2.5));
+            assert!(out.windows(2).all(|w| w[1] < w[0] * 1.2 + 1e-4), "it swings");
+            let [r, g, _] = rig.street();
+            assert!((0.8..1.15).contains(&(g / r)), "a tint: {:?}", rig.street());
+        }
+    }
+
+    /// The same, whatever the street sends back of our light and has of its own, with a sky that this
+    /// image has, has not (always black), and none in view.
+    #[test]
+    fn the_days_light_goes_from_any_street() {
+        let Some(mut rig) = Rig::new() else { return };
+        for (above, sky) in [(4.0, 0.3), (0.0, 0.3), (0.0, 0.0)] {
+            for sends in [0.15, 0.23, 0.35, 0.5] {
+                for own in [0.011, 0.1, 0.3] {
+                    rig.sends = sends;
+                    rig.poison(HELD - 1, [0.0; 4]);
+                    rig.poison(HELD + 5, [0.0; 4]);
+                    rig.stay(2.0, 10.0, sky, above, |_, _| DAY, |_| 1.0);
+                    rig.stay(16.0, 4.0, sky, above / 1000.0, |_, _| [own; 3], |_| 0.0);
+                    let out = rig.stay(4.0, 16.0, sky, above / 1000.0, |_, _| [own; 3], out_of_a_door);
+                    let (at, rest) = (out[44], own / (1.0 - sends));
+                    println!("sky {above} on {sky}, sends {sends}, own {own}: {at:.3} after 2.75 s, at rest {rest:.3}");
+                    // (It leaps no more within an EV of where it goes; the rest is slow.)
+                    assert!((at / rest).log2().abs() < 1.3, "{at} {rest}");
+                }
+            }
+        }
+    }
+
+    /// By day under a wide bridge and at the open side of a garage, where no roof is told: no leap.
+    #[test]
+    fn a_bridge_keeps_the_days_light() {
+        let Some(mut rig) = Rig::new() else { return };
+        for open in [0.4, 0.6, 1.0] {
+            rig.poison(HELD - 1, [0.0; 4]);
+            rig.poison(HELD + 5, [0.0; 4]);
+            let day = *rig.stay(3.0, 16.0, 0.3, 4.0, |_, _| DAY, |_| 1.0).last().unwrap();
+            let under = rig.stay(10.0, 16.0, 0.0, 0.0, |_, _| [0.05; 3], move |_| open);
+            println!("open {open}: {day:.2} -> {:.2}", under[159]);
+            // No faster than v11's, a tenth of an EV a second or so.
+            assert!(under.windows(2).all(|w| w[1] > 0.98 * w[0]) && under[159] > 0.4 * day);
+        }
+    }
+
+    /// What `raise` notes for the rule: our own light where it is all there is, and none on the sky.
+    #[test]
+    fn what_raise_notes_is_the_streets_light() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.poison(HELD - 1, [0.0; 4]);
+        rig.stay(1.0, 16.0, 0.3, 4.0, |_, _| DAY, |_| 1.0);
+        let street = rig.street();
+        let notes = rig.raise();
+        let note = |row: usize| notes[(row * 64 + 32) * 25 + 12];
+        println!("{street:?} noted {:?} sky {:?}", note(25), note(3));
+        assert!((0.9..1.6).contains(&(note(25)[0] / street[0])) && note(25)[3] >= 1.0);
+        assert_eq!(note(3)[..3], [0.0; 3]);
+    }
+
+    /// A day comes to rest at the light it did.
+    #[test]
+    fn a_day_is_as_bright_as_before() {
+        let Some(mut rig) = Rig::new() else { return };
+        let ends = [true, false].map(|v11| {
+            rig.v11 = v11;
+            rig.poison(HELD - 1, [0.0; 4]);
+            // Two thirds in the sun and a third in the shade.
+            *rig.stay(20.0, 10.0, 0.3, 4.0, |x, _| if x < 0.66 { DAY } else { [0.4; 3] }, |_| 1.0).last().unwrap()
+        });
+        println!("{ends:?}");
+        assert!((ends[1] / ends[0] - 1.0).abs() < 0.1, "{ends:?}");
+    }
+
+    /// A signal and a lit front at a crossing, an eighth of what is far away: they do not light the road.
+    #[test]
+    fn a_lit_front_does_not_light_the_street() {
+        let Some(mut rig) = Rig::new() else { return };
+        for (from, most) in [(0.88, 3.0), (0.7, 4.5), (0.5, 4.5)] {
+            let peaks = [true, false].map(|v11| {
+                rig.v11 = v11;
+                // What the case before left in the cells is gone first.
+                rig.stay(1.0, 16.0, 0.3, 0.004, |_, _| NIGHT, |_| 1.0);
+                rig.poison(HELD - 1, [0.0; 4]);
+                let before = *rig.stay(4.0, 16.0, 0.3, 0.004, |_, _| NIGHT, |_| 1.0).last().unwrap();
+                let lit = rig.stay(4.0, 16.0, 0.3, 0.004, |x, _| if x > from { [3.0, 1.0, 0.8] } else { NIGHT }, |_| 1.0);
+                lit.iter().copied().fold(0.0, f32::max) / before
+            });
+            println!("a front on {:.0}%: {peaks:?}", 100.0 - from * 100.0);
+            assert!(peaks[0] > 8.0, "the rig does not show the bug: {peaks:?}");
+            assert!(peaks[1] < most, "{peaks:?}");
+        }
+    }
+
+    /// By day: down a ramp, whose dark end is all that is far, before the roof is known and after; and
+    /// before a shaded front. The street's light stays.
+    #[test]
+    fn a_ramp_and_a_shaded_front_keep_the_days_light() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.poison(HELD - 1, [0.0; 4]);
+        let day = *rig.stay(4.0, 16.0, 0.3, 4.0, |_, _| DAY, |_| 1.0).last().unwrap();
+        let ramp = *rig.stay(3.0, 16.0, 0.0, 0.0, |_, _| NIGHT, |_| 1.0).last().unwrap();
+        let roof = *rig.stay(20.0, 8.0, 0.0, 0.0, |_, _| NIGHT, |_| 0.0).last().unwrap();
+        rig.stay(4.0, 16.0, 0.3, 4.0, |_, _| DAY, |_| 1.0);
+        let front = *rig.stay(3.0, 16.0, 0.2, 4.0, |_, _| [0.35; 3], |_| 1.0).last().unwrap();
+        println!("day {day:.2} ramp {ramp:.2} roof {roof:.2} front {front:.2}");
+        assert!(ramp > 0.7 * day && roof > 0.95 * ramp && front > 0.7 * day);
+    }
+
+    /// The hours go by, down to the night and up again: no more than a few times off, no swings.
+    #[test]
+    fn dusk_and_dawn_are_followed() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.poison(HELD - 1, [0.0; 4]);
+        rig.stay(4.0, 10.0, 0.3, 4.0, |_, _| DAY, |_| 1.0);
+        let at = |t: f32| (4.0f32.ln() * (1.0 - t) + 0.011f32.ln() * t).exp();
+        let mut worst = 0.0f32;
+        for (n, up) in (0..60).map(|n| (n, false)).chain((0..60).map(|n| (n, true))) {
+            let t = n as f32 / 59.0;
+            let now = at(if up { 1.0 - t } else { t });
+            let is = *rig.stay(1.0, 10.0, 0.3, now, |_, _| [now; 3], |_| 1.0).last().unwrap();
+            worst = worst.max((is / now).log2().abs());
+        }
+        println!("off by {worst:.1} EV at most");
+        assert!(worst < 4.5, "{worst}");
+        let end = *rig.stay(3.0, 10.0, 0.3, 4.0, |_, _| [4.0; 3], |_| 1.0).last().unwrap();
+        assert!((3.5..6.0).contains(&end), "{end}");
+    }
+
+    /// Looking in and out at a lit hall through a crack in the door, again and again.
+    #[test]
+    fn a_crack_in_the_door_again_and_again() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.show(kitchen(0.0));
+        rig.frame(Estimator::Stabilized, TUNE, 2.0);
+        let mut seen: Vec<f32> = Vec::new();
+        for n in 0..60 {
+            rig.show(kitchen(if n % 10 < 5 { 0.06 } else { 0.0 }));
+            rig.frame(Estimator::Stabilized, TUNE, 0.06);
+            seen.push(rig.at_left(Estimator::Stabilized, TUNE));
+        }
+        let most = seen.windows(6).map(|w| w[5] / w[0]).fold(0.0f32, f32::max);
+        println!("{most:.2} times in 0.3 s at most");
+        assert!(most < 1.4, "{most}");
+    }
 
     /// The kitchen of the v10 recordings: dim walls and a small lamp, and a white hall that takes the
     /// right `hall` of the picture.
@@ -2621,10 +3262,58 @@ mod tests {
     #[test]
     fn a_texel_that_is_no_exposure_is_told() {
         // 2^-1.5 and -1.5, to 2.0; then what v10 printed for an unwritten buffer.
-        assert_eq!(exposure::evs([0x35a8, 0xbe00, 0x4000, 0x3c00]), Some((-1.5, 2.0)));
-        assert_eq!(exposure::evs([0, 0xf000, 0, 0]), None);
-        assert_eq!(exposure::evs([0; 4]), None);
-        assert_eq!(exposure::evs([0x7e00; 4]), None);
+        let halves = |t: [u16; 4]| exposure::evs(exposure::texel_of([u32::from(t[0]) | u32::from(t[1]) << 16, u32::from(t[2]) | u32::from(t[3]) << 16, 0, 0], true));
+        assert_eq!(halves([0x35a8, 0xbe00, 0x4000, 0x3c00]), Some((-1.5, 2.0)));
+        assert_eq!(halves([0, 0xf000, 0, 0]), None);
+        assert_eq!(halves([0; 4]), None);
+        assert_eq!(halves([0x7e00; 4]), None);
+        // The title's own are whole floats.
+        let whole = [(-1.5f32).exp2(), -1.5, 2.0, 1.0].map(f32::to_bits);
+        assert_eq!(exposure::evs(exposure::texel_of(whole, false)), Some((-1.5, 2.0)));
+        assert_eq!(exposure::evs(exposure::texel_of([f32::NAN.to_bits(); 4], false)), None);
+    }
+
+    #[test]
+    fn a_jump_of_the_light_is_told_once() {
+        let mut jumps = exposure::Jumps::default();
+        let mut told = Vec::new();
+        for n in 0..100 {
+            let at = n as f32 * 0.06;
+            // Eight times as bright from the thirtieth frame on, and slowly up before it.
+            let seen = if n < 30 { 0.01 + n as f32 * 0.0001 } else { 0.1 };
+            // And the exposure alone, by two EV, at the eightieth; not read before the tenth.
+            let ev = if n < 10 { f32::NAN } else if n < 80 { 3.0 } else { 5.0 };
+            told.extend(jumps.next(at, [seen, seen, 0.0, 0.0, ev]).map(|was| (n, was[0], was[4])));
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].0 == 30 && told[0].1 < 0.02 && (told[1].0, told[1].2) == (80, 3.0), "{told:?}");
+    }
+
+    #[test]
+    fn the_shades_looks() {
+        // v11's is what v11 had, and gives what it gave.
+        let v11 = LOOKS[0].1;
+        assert_eq!(v11, Look { street: 1.0, covered: 0.2, crease: 0.4, by_room: 0.0 });
+        assert_eq!(by_place(Some(0.5), 0.03, 1.0, 4.0, true, v11).0, 0.2 + 0.8 * 0.25);
+        // Each after it gives the shade less, everywhere.
+        for pair in LOOKS.windows(2) {
+            for out in [0.0, 0.3, 1.0] {
+                let share = |l: Look| by_place(Some(out), 0.03, 1.0, 4.0, true, l).0;
+                assert!(share(pair[1].1) < share(pair[0].1) && pair[1].1.crease < pair[0].1.crease);
+            }
+        }
+        assert_eq!((by_room(0.0, Some(0.0)), by_room(1.0, Some(0.0))), (0.0, 1.0));
+        assert!(by_room(1.0, Some(1.0)) > 500.0);
+    }
+
+    #[test]
+    fn the_streets_settings() {
+        let none = Street::read(|_| None);
+        assert_eq!(none, Street { back: 0.25, top: 0.75, up: 0.5, down: 0.12, leap: 8.0, sky_cap: 0.0 });
+        assert_eq!(Street::read(|_| Some("nan".into())), none);
+        assert_eq!(Street::read(|_| Some("7".into())).back, 0.9);
+        // The estimators of before keep their street.
+        assert!(street_on(Estimator::Stabilized) && !street_on(Estimator::Legacy) && !street_on(Estimator::Darner));
     }
 
     #[test]
@@ -2691,7 +3380,15 @@ mod tests {
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
         assert_eq!((names[SKY_SHARE], names[LOWEST]), ("sky_share", "lowest"), "{names:?}");
-        assert_eq!(names[HOLD_BY..], ["hold_by", "rim", "mode", "fresh", "rise", "sink_by", "tint", "slack"]);
+        assert_eq!(names[HOLD_BY..STREET_AT], ["hold_by", "rim", "mode", "fresh", "rise", "sink_by", "tint", "slack"]);
+        assert_eq!(names[STREET_AT..LOOK_AT], ["back", "top", "up", "down", "leap", "seconds", "sky_cap", "open_sky"]);
+        assert_eq!(names[LOOK_AT..], ["crease", "by_room"]);
+        // The numbers after the outdoors' that the read-back copies, in its order.
+        for (n, name) in ["HELD", "STATS", "SPOILT", "STREET", "SKY", "WATCH", "OWN", "RULE"].iter().enumerate() {
+            assert!(SOURCE.contains(&format!("#define {name} (OUTDOORS + {})", n + 1)), "{name}");
+        }
+        assert_eq!(KEPT, 8);
+        assert!(SOURCE.contains(&format!("#define ROOM_LEAST {ROOM_LEAST:?}")));
     }
 
     /// A figure (reflectance 0.6) that is half of what its own place sees, before dim walls, with
@@ -2707,7 +3404,7 @@ mod tests {
             }
             light
         };
-        let (_, _, _, _, most) = by_place(Some(0.0), 0.03, 0.8, 4.0, true);
+        let (_, _, _, _, most) = by_place(Some(0.0), 0.03, 0.8, 4.0, true, LOOKS[0].1);
         assert!(settled(4.0) > 2.0, "{}", settled(4.0));
         assert!(settled(8.0) == 50.0);
         assert!(settled(most) < 0.1, "{}", settled(most));
@@ -2724,7 +3421,7 @@ mod tests {
             [0, 1, 2].map(|k| found[k].max(sky[k] * fit))
         };
         assert!(raised(1.0)[0] > 1.7 * raised(1.0)[2], "{:?}", raised(1.0));
-        assert_eq!(raised(by_place(Some(0.0), 0.03, 0.8, 4.0, true).4), [0.1; 3]);
+        assert_eq!(raised(by_place(Some(0.0), 0.03, 0.8, 4.0, true, LOOKS[0].1).4), [0.1; 3]);
     }
 
     #[test]
@@ -2747,13 +3444,13 @@ mod tests {
 
     #[test]
     fn rooms_get_the_floor_and_streets_the_sky() {
-        assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
-        assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
+        assert_eq!(by_place(None, 0.03, 0.8, 4.0, true, LOOKS[0].1), (0.0, 0.03, 1.0, 1.0, 1.0));
+        assert_eq!(by_place(None, 0.03, 0.8, 4.0, false, LOOKS[0].1), (0.0, 0.03, 1.0, 1.0, 4.0));
         // Under a roof a fifth of the street's light, through its openings.
-        let (sky_share, rest) = { let p = by_place(Some(0.0), 0.03, 0.8, 4.0, true); (p.0, (p.1, p.2, p.3, p.4)) };
+        let (sky_share, rest) = { let p = by_place(Some(0.0), 0.03, 0.8, 4.0, true, LOOKS[0].1); (p.0, (p.1, p.2, p.3, p.4)) };
         assert!((sky_share - 0.16).abs() < 1e-6);
         assert_eq!(rest, (0.03, 0.0, 0.5, 0.0));
-        assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true), (0.8, 0.015, 1.0, 1.0, 1.0));
+        assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true, LOOKS[0].1), (0.8, 0.015, 1.0, 1.0, 1.0));
         assert_eq!((env_sky(None), env_sky(Some("0.5")), env_sky(Some("nan")), env_sky(Some("9"))), (0.8, 0.5, 0.8, 2.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
     }

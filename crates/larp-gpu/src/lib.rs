@@ -46,7 +46,7 @@ pub mod mips;
 mod detile_gpu;
 mod ambient;
 mod blackbox;
-pub use ambient::{ask_estimator, ask_night_floor};
+pub use ambient::{ask_estimator, ask_look, ask_look_part, ask_night_floor, ask_street};
 mod mirror;
 mod program_text;
 mod bufobj;
