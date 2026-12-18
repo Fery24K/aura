@@ -482,6 +482,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
+        slab_live_mb = mb(crate::ownedslab::bytes()[0]),
+        slab_heaps_mb = mb(crate::ownedslab::bytes()[1]),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,

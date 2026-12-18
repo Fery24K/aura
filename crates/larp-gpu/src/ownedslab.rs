@@ -168,6 +168,12 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+/// Bytes of the copies alive and of the heaps kept for them, both kinds
+/// (AURA: the memory summary's, to size a slot-reusing slab before one is made).
+pub(crate) fn bytes() -> [u64; 2] {
+    [COUNTS.live.load(Relaxed) + SHARED_COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed) + SHARED_COUNTS.kept.load(Relaxed)]
+}
+
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
