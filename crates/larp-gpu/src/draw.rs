@@ -7573,13 +7573,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            if crate::ambient::exposure::wanted()
-                && let [target] = self.targets[..]
-                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
-                && let Some(target) = crate::resource::host_resource(target as This)
-            {
-                crate::ambient::exposure::note_texel(list, p.stages.iter().map(|s| s.shader.hash.as_str()), &target);
-            }
+            self.note_exposure(list);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7709,6 +7703,19 @@ impl State {
         true
     }
 
+    /// AURA: after a draw: the exposure's is read back for the log.
+    #[inline(always)]
+    fn note_exposure(&self, list: &HostList) {
+        if crate::ambient::exposure::wanted()
+            && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            && p.stages.last().is_some_and(|s| s.shader.hash == crate::ambient::exposure::PROGRAM)
+            && let Some(&target) = self.targets.first()
+            && let Some(target) = crate::resource::host_resource(target as This)
+        {
+            crate::ambient::exposure::note_texel(list, &target);
+        }
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -7760,6 +7767,7 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            self.note_exposure(list);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

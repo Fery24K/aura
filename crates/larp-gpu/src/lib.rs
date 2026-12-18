@@ -45,6 +45,8 @@ pub mod pieces;
 pub mod mips;
 mod detile_gpu;
 mod ambient;
+mod blackbox;
+pub use ambient::{ask_estimator, ask_night_floor};
 mod mirror;
 mod program_text;
 mod bufobj;

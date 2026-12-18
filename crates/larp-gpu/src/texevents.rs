@@ -1359,7 +1359,10 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 const SPARES: usize = 2;
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
-const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// AURA: not two seconds. Three of the five longest freezes of v10's session (2.6 to 3.8 s) held a
+/// wait for the recording of a list of 2.02 to 2.21 s: this wait run out, then an arena made in
+/// some twenty milliseconds. One too many is kept as a spare or let go.
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a cut short of arena room does ([`upload_then`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1458,17 +1461,26 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                 }
                 Short::Wait => {
                     g = ARENA_MADE
-                        .wait_timeout(g, std::time::Duration::from_millis(100))
+                        .wait_timeout(g, std::time::Duration::from_millis(25))
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
                 Short::Make => {
+                    let waited_out = q.making;
                     // Waited out another's making: this one is made beside
                     // it, and `making` stays the other's.
                     let mine = !q.making;
                     q.making = true;
                     drop(g);
+                    let began = std::time::Instant::now();
                     let made = make_upload(Want::Arena);
+                    if waited_out {
+                        tracing::warn!(
+                            made_in_ms = began.elapsed().as_millis() as u64,
+                            "texture uploads: another thread's arena did not come in {} ms, one made here",
+                            ARENA_WAIT.as_millis()
+                        );
+                    }
                     g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let q = g.get_or_insert_with(Queue::default);
                     if mine {

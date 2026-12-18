@@ -165,6 +165,9 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Frames presented since the last line of [`heaviest`], timed or not.
+static ALL_FRAMES: AtomicU64 = AtomicU64::new(0);
+
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
@@ -174,6 +177,7 @@ pub(crate) fn frame() {
         static PRESENTED: AtomicU64 = AtomicU64::new(0);
         let timed = PRESENTED.fetch_add(1, Ordering::Relaxed) % SAMPLE_EVERY == 0;
         SAMPLING.store(timed, Ordering::Relaxed);
+        ALL_FRAMES.fetch_add(1, Ordering::Relaxed);
         FRAMES.fetch_add(u64::from(timed), Ordering::Relaxed);
     }
 }
@@ -1011,30 +1015,63 @@ pub(crate) fn report() {
     }
 }
 
+/// The part of what [`part_of`] does not know.
+const NO_PART: &str = "outros";
+
 /// The part of a frame the program named `name` (the title's own name, or a mark of the layer's)
 /// is of, for [`heaviest`]: the first whose words its name has.
 fn part_of(name: &str) -> &'static str {
-    const PARTS: [(&str, &[&str]); 8] = [
+    const PARTS: [(&str, &[&str]); 15] = [
         ("sombras", &["Shadow"]),
-        ("upscaler", &["TAA2", "Upscale", "FSR", "DLSS", "XeSS"]),
-        ("agua/reflexos", &["Water", "Reflect", "Mirror", "MIRROR", "SSR"]),
-        ("luz indireta/RT", &["Irradiance", "ScreenProbe", "Gather", "Raytrac", "RTAO", "SSRO", "stand-in", "Ambient", "Diffusion"]),
-        ("volumetricos", &["Volum", "Fog", "Scatter", "Cloud", "Sky"]),
-        ("transparencias", &["Alpha", "ptfx", "Vfx", "Particle", "Glass", "TRANSLUCENCY", "BLURTRANSMISSION"]),
-        ("pos-processamento", &["PostFX", "Exposure", "Bloom", "Blur", "Composite", "Sharpen", "Sharp", "DOF", "Lens"]),
-        ("materiais/geometria", &["PBR_MATERIAL", "Deferred", "Textured", "VBuffer", "GBuffer", "LinearDepth", "Entity", "Weathering", "Skin"]),
+        ("upscaler", &["TAA2", "Upscale", "upscale", "FSR", "DLSS", "XeSS"]),
+        ("interface e mapa", &["FVertexCxform", "FTexTG", "Minimap", "GPSDraw", "MapBG", "MapFires", "FOW", "InteriorDraw", "Rounded", "PS_DrawMask"]),
+        ("agua/reflexos", &["Water", "Reflect", "Mirror", "MIRROR", "SSR", "Ocean", "RayMiss", "TemporalResolveOpaque", "TemporalResolve1_Opaque", "TemporalResolve2_Opaque"]),
+        (
+            "luz indireta/RT",
+            &[
+                "Irradiance", "ScreenProbe", "Gather", "Raytrac", "RTAO", "SSRO", "stand-in", "Ambient", "Diffusion", "BentCone", "SVGF", "Denoise",
+                "RayTile", "RayBin", "RayBudget", "RayCo", "CS_Primary_", "ScreenSpaceRadiance", "ray-tracing",
+            ],
+        ),
+        ("volumetricos", &["Volum", "Fog", "Scatter", "Cloud", "Sky", "Raymarch", "Transmittance", "LightMap"]),
+        ("copias e envios do AURA", &["layer:", "CopyBuffer"]),
+        ("transparencias", &["Alpha", "ptfx", "Vfx", "Particle", "Glass", "TRANSLUCENCY", "BLURTRANSMISSION", "alphathreshold", "nolocallights", "Octa", "corona", "lightAtlas", "Distant"]),
+        ("decalques e trilhas", &["Decal", "decal", "TrailMap", "Trailmap", "Trail", "Decoration", "Puddle", "Ripple", "ripple", "Foam", "foam", "Disturb"]),
+        (
+            "pos-processamento",
+            &[
+                "PostFX", "Exposure", "Bloom", "Blur", "Composite", "Sharpen", "Sharp", "DOF", "Lens", "LUT", "Gaussian", "HeatHaze", "BrightPass", "Ghosts",
+                "Flare", "Luminance", "Histogram", "Bilateral", "Autofocus", "CoC", "PrefilterColor", "SceneColor", "Aberrat",
+            ],
+        ),
+        ("pintura dos veiculos", &["VehicleLivery", "VehiclePaint"]),
+        (
+            "materiais/geometria",
+            &["PBR_MATERIAL", "Deferred", "Textured", "VBuffer", "GBuffer", "GBuf", "LinearDepth", "Entity", "Weathering", "Skin", "SSS", "Hair", "Foliage", "MaterialTile", "VelocityFill"],
+        ),
+        (
+            "profundidade e corte",
+            &["DepthPyramid", "DepthCopy", "DepthDown", "DepthDouble", "CopyDepth", "ClosestDepth", "Depth", "PositionOnly", "Cull", "Meshlet", "MinMax", "Stencil", "PackInstances", "ClusterLights", "LightCluster"],
+        ),
+        ("simulacao (vento, tecido, rosto)", &["Wind", "FFT", "Sim", "Advect", "Sweep", "Strand", "Spline", "Blendshape", "Morphable", "Deform", "SurfaceWave", "Emit"]),
+        ("copias e limpezas do jogo", &["Blit", "Copy", "Clear", "Mipmap", "Downsample", "Compress", "Reset"]),
     ];
-    PARTS.iter().find(|(_, words)| words.iter().any(|w| name.contains(w))).map_or("outros", |(part, _)| part)
+    PARTS.iter().find(|(_, words)| words.iter().any(|w| name.contains(w))).map_or(NO_PART, |(part, _)| part)
 }
 
 /// AURA: the line of the heaviest passes, from the frames timed since the last ([`SAMPLE_EVERY`]):
-/// the card's time a frame on the graphics queue, by part of the frame, and the five heaviest
-/// programs (a pipeline's draws under its last stage's).
+/// the card's time a frame, by part of the frame, the five heaviest programs (a pipeline's draws
+/// under its last stage's; `x`: in how many stretches), and the heaviest of no part. The two queues
+/// run at once, so the graphics queue's time is what is set against the frame's.
 fn heaviest() {
     let frames = FRAMES.swap(0, Ordering::Relaxed) as f64;
+    let presented = ALL_FRAMES.swap(0, Ordering::Relaxed) as f64;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let since = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(std::time::Instant::now()).map(|t| t.elapsed().as_secs_f64() * 1e3);
     let sums = [0, 1].map(|q| SUMS[q].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default());
-    let mut programs: std::collections::HashMap<String, f64> = Default::default();
+    let mut programs: std::collections::HashMap<String, (f64, f64)> = Default::default();
     let mut parts: std::collections::HashMap<&str, f64> = Default::default();
+    let mut queues = [0.0; 2];
     for (queue, sums) in sums.into_iter().enumerate() {
         let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
             continue;
@@ -1042,23 +1079,32 @@ fn heaviest() {
         for (name, s) in sums {
             let last = name.strip_prefix(DRAWS).map_or(name.as_str(), |p| p.rsplit(" + ").next().unwrap_or(p));
             let ms = s.ticks as f64 * 1e3 / hz as f64 / frames.max(1.0);
+            queues[queue] += ms;
             *parts.entry(part_of(last)).or_default() += ms;
-            *programs.entry(last.to_owned()).or_default() += ms;
+            let of = programs.entry(last.to_owned()).or_default();
+            *of = (of.0 + ms, of.1 + s.stretches as f64 / frames.max(1.0));
         }
     }
     if frames == 0.0 || programs.is_empty() {
         return;
     }
-    let all: f64 = parts.values().sum();
-    let list = |of: Vec<(String, f64)>, most: usize| {
-        let mut of = of;
-        of.sort_by(|a, b| b.1.total_cmp(&a.1));
-        of.iter().take(most).map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join("; ")
-    };
+    let mut programs: Vec<(String, (f64, f64))> = programs.into_iter().collect();
+    programs.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let mut parts: Vec<(&str, f64)> = parts.into_iter().collect();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let said = |(name, (ms, n)): &(String, (f64, f64))| format!("{name} {ms:.1} x{n:.0}");
+    let all = queues[0] + queues[1];
+    let named = all - parts.iter().find(|(p, _)| *p == NO_PART).map_or(0.0, |p| p.1);
+    let frame_ms = since.filter(|_| presented > 0.0).map_or(0.0, |ms| ms / presented);
+    let [w, h] = crate::ambient::render_size();
     tracing::info!(
-        "gpu_pass_top5 (ms a frame, {frames:.0} frames timed, {all:.1} in all): {} | by part: {}",
-        list(programs.into_iter().collect(), 5),
-        list(parts.into_iter().map(|(p, ms)| (p.to_owned(), ms)).collect(), 9)
+        "gpu_pass_top5 (ms a frame at {w}x{h}, {frames:.0} frames timed, {all:.1} in all: graphics {:.1}, compute beside it {:.1}; the frame's time {frame_ms:.1}; named {:.0}%): {} | by part: {} | no part: {}",
+        queues[0],
+        queues[1],
+        100.0 * named / all.max(1e-6),
+        programs.iter().take(5).map(said).collect::<Vec<_>>().join("; "),
+        parts.iter().map(|(part, ms)| format!("{part} {ms:.1}")).collect::<Vec<_>>().join("; "),
+        programs.iter().filter(|(name, _)| part_of(name) == NO_PART).take(4).map(said).collect::<Vec<_>>().join("; "),
     );
 }
 
@@ -1147,6 +1193,12 @@ mod tests {
             ("CS_ScreenProbes_Trace_0", "luz indireta/RT"),
             ("PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7", "transparencias"),
             ("TL_PS_PBR_MATERIAL_STANDARD_27310b67", "materiais/geometria"),
+            ("PS_VehicleLiveryOffOnlyDeferred_34f92402_Wrapped [pixel 00]", "pintura dos veiculos"),
+            ("FVertexCxformEAlpha_dc4780ad_Wrapped [pixel 00]", "interface e mapa"),
+            ("layer: mip handles' copies", "copias e envios do AURA"),
+            ("layer: a stand-in for the indirect light", "luz indireta/RT"),
+            ("CS_LUT3DBakeColorGradingAdjustments_39a5dbbe_Wrapped [compute 00]", "pos-processamento"),
+            ("PS_BlitColour_6e5520d1_Wrapped [pixel 00]", "copias e limpezas do jogo"),
             ("CS_TAA2_Sharpen_f954e59e", "upscaler"),
             ("compute 0123456789abcdef", "outros"),
         ] {

@@ -76,6 +76,11 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// What finds the indirect light without ray tracing (`larp_gpu::ask_estimator`): 0 v10's,
+    /// 1 Darner's, 2 stabilized, 3 none.
+    IndirectLight,
+    /// Dark paint in a street reflects more of the light far away (`larp_gpu::ask_night_floor`).
+    NightFloor,
 }
 
 impl Target {
@@ -100,6 +105,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::IndirectLight => Some("stabilized"),
+            Target::NightFloor => Some("off"),
         }
     }
 
@@ -123,7 +130,9 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::IndirectLight
+            | Target::NightFloor => false,
         }
     }
 }
@@ -627,6 +636,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "ambient_estimator",
+        page: Page::Picture,
+        label: "Indirect light",
+        about: "Without ray tracing. stabilized: no flashes as lit places enter the view. legacy: as before. off: to compare only.",
+        target: Target::IndirectLight,
+        choices: &[c("legacy", 0.0), c("darner", 1.0), c("stabilized", 2.0), c("off", 3.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_ESTIMATOR"),
+    },
+    Setting {
+        key: "night_floor_boost",
+        page: Page::Picture,
+        label: "Brighter cars at night",
+        about: "Experimental. On: dark paint far from street lamps reflects more of the light in the distance.",
+        target: Target::NightFloor,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NIGHT_FLOOR"),
     },
     Setting {
         key: "scaling_mode",

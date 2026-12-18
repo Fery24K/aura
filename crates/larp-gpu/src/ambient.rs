@@ -73,7 +73,7 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -215,6 +215,9 @@ const DEFAULT_AIR: &str = "1";
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
+    if estimator() == Estimator::Off {
+        return Set::Off;
+    }
     *SET.get_or_init(|| parse(&std::env::var("LARP_AMBIENT").unwrap_or_else(|_| DEFAULT_SHARE.to_owned())))
 }
 
@@ -289,27 +292,134 @@ fn band_now() -> Option<Band> {
     rt_band()
 }
 
-/// [`hold`] when `LARP_AMBIENT_HOLD` is unset: without it looking down, or crouching before a
+/// The slow mean's share, but in [`Estimator::Darner`]: without it looking down, or crouching before a
 /// counter, darkened the place; at a half the light of the place before stayed on for seconds
 /// after a door (a lit house left at night, a sunlit street before a garage).
 const DEFAULT_HOLD: f32 = 0.35;
 
 /// The multiples of the estimate the title's leftover light is kept
 /// between ([`bounds_of`]).
-/// `LARP_AMBIENT_HOLD=<share>` (0 to 0.9; unset: [`DEFAULT_HOLD`], 0: off): how much of a
-/// point's light comes from the room's slow mean instead of what is on screen
-/// now (0.2 without it). For rooms that go dark when their lamp leaves the view (#305).
-fn hold() -> f32 {
-    static HOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *HOLD.get_or_init(|| {
-        let set = std::env::var("LARP_AMBIENT_HOLD").ok().and_then(|v| v.trim().parse::<f32>().ok());
-        let share = set.unwrap_or(DEFAULT_HOLD);
-        let share = if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 };
-        if share > 0.0 {
-            tracing::info!(share, "the stand-in holds the room's light (LARP_AMBIENT_HOLD)");
+/// AURA: what finds the light around, chosen live (F10 > Picture > Indirect light).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Estimator {
+    /// v10's: one texel in four, the picture's light as it is this instant.
+    Legacy,
+    /// Darner's of 2026.12.17: every texel, half of the frame before, half from the slow mean.
+    Darner,
+    /// The place's light kept to a level that moves in time (`mean` in [`SOURCE`]).
+    Stabilized,
+    /// None, to see what the title's own light does: the cells and points go on, for reflections.
+    Off,
+}
+
+static ESTIMATOR: AtomicU32 = AtomicU32::new(Estimator::Stabilized as u32);
+/// Paint in a street reflects at least a quarter of the light far away, not 15% of it.
+static NIGHT_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The menu's choice, by its place in [`Estimator`] (`None`: stabilized).
+pub fn ask_estimator(choice: Option<u32>) {
+    let choice = choice.filter(|c| *c <= Estimator::Off as u32).unwrap_or(Estimator::Stabilized as u32);
+    if ESTIMATOR.swap(choice, AtomicOrdering::Relaxed) != choice {
+        tracing::info!(estimator = ?estimator(), "indirect light: the estimator is changed");
+    }
+}
+
+/// The menu's choice for dark paint in a street ([`NIGHT_FLOOR`]).
+pub fn ask_night_floor(on: bool) {
+    if NIGHT_FLOOR.swap(on, AtomicOrdering::Relaxed) != on {
+        tracing::info!(on, "indirect light: the night floor of reflections is changed");
+    }
+}
+
+fn estimator() -> Estimator {
+    match ESTIMATOR.load(AtomicOrdering::Relaxed) {
+        0 => Estimator::Legacy,
+        1 => Estimator::Darner,
+        3 => Estimator::Off,
+        _ => Estimator::Stabilized,
+    }
+}
+
+static RENDERED: AtomicU64 = AtomicU64::new(0);
+
+/// The size the title renders at, from the last depth met here (0x0 before one).
+pub(crate) fn render_size() -> [u32; 2] {
+    let both = RENDERED.load(AtomicOrdering::Relaxed);
+    [(both >> 32) as u32, both as u32]
+}
+
+fn far_light_share() -> f32 {
+    if NIGHT_FLOOR.load(AtomicOrdering::Relaxed) { 0.25 } else { 0.15 }
+}
+
+/// What [`Estimator::Stabilized`] goes by, from the environment (`options.ini`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Tune {
+    /// `LARP_AMBIENT_HOLD`, 0 to 0.9: how much of a point's light comes from the slow level
+    /// instead of what is on screen now (#305).
+    hold: f32,
+    /// `LARP_AMBIENT_RIM`, 0 to 0.4: the part of the picture at each edge whose light counts less.
+    rim: f32,
+    /// `LARP_AMBIENT_RISE` and `LARP_AMBIENT_SINK`, in seconds: two thirds of the way up, and down.
+    rise: f32,
+    sink: f32,
+    /// `LARP_AMBIENT_SLACK`, in EV: how far the light may be from its level at once.
+    slack: f32,
+    /// `LARP_AMBIENT_SAMPLE`: `quarter` (0), `rotating` (1) or `full` (2), the texels read.
+    sample: u32,
+}
+
+impl Tune {
+    fn read(get: impl Fn(&str) -> Option<String>) -> Self {
+        let number = |name: &str, default: f32, least: f32, most: f32| {
+            get(name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default).clamp(least, most)
+        };
+        Self {
+            hold: number("LARP_AMBIENT_HOLD", DEFAULT_HOLD, 0.0, 0.9),
+            rim: number("LARP_AMBIENT_RIM", 0.15, 0.0, 0.4),
+            rise: number("LARP_AMBIENT_RISE", 1.2, 0.05, 30.0),
+            sink: number("LARP_AMBIENT_SINK", 2.5, 0.05, 30.0),
+            slack: number("LARP_AMBIENT_SLACK", 0.25, 0.0, 4.0),
+            sample: match get("LARP_AMBIENT_SAMPLE").as_deref().map(str::trim) {
+                Some("quarter") => 0,
+                Some("rotating") => 1,
+                _ => 2,
+            },
         }
-        share
+    }
+}
+
+fn tune() -> Tune {
+    static TUNE: OnceLock<Tune> = OnceLock::new();
+    *TUNE.get_or_init(|| {
+        let tune = Tune::read(|name| std::env::var(name).ok());
+        tracing::info!(estimator = ?estimator(), night_floor = far_light_share(), ?tune, "indirect light: what it starts with (the numbers are the stabilized estimator's)");
+        tune
     })
+}
+
+/// The step of `dt` seconds towards a value reached by two thirds in `tau`: the same after the same
+/// time at any rate of frames.
+fn step_of(dt: f32, tau: f32) -> f32 {
+    1.0 - (-dt / tau).exp()
+}
+
+/// The estimator's root constants ([`HOLD_BY`] on) for a frame `dt` seconds after the last, the
+/// `turn`th. After a second without one (a loading screen, the title in the background) the light
+/// begins afresh.
+fn estimator_words(kind: Estimator, tune: Tune, dt: f32, turn: u32) -> [u32; 8] {
+    let afresh = u32::from(dt > 1.0) << 3;
+    let dt = dt.clamp(0.0, 0.25);
+    // Opposite corners first, so that two frames see most of a place of two by two.
+    let turn = [0, 3, 1, 2][turn as usize % 4] << 4;
+    let (hold, rim, mode, fresh) = match kind {
+        Estimator::Legacy => (DEFAULT_HOLD, 0.0, 0, 1.0),
+        Estimator::Darner => (0.5, 0.0, 2, 0.5),
+        Estimator::Stabilized | Estimator::Off => (tune.hold, tune.rim, tune.sample | 4, step_of(dt, 0.1)),
+    };
+    let (rise, sink) = (step_of(dt, tune.rise), step_of(dt, tune.sink));
+    let word = f32::to_bits;
+    [word(hold), word(rim), mode | afresh | turn, word(fresh), word(rise), word(sink), word(0.5 * rise), word(tune.slack.exp2())]
 }
 
 /// The slow mean's step for a frame `dt` seconds after the last: 0.04 at 30 frames a second, and the
@@ -318,12 +428,12 @@ fn follow_of(dt: f32) -> f32 {
     1.0 - 0.96f32.powf(dt.clamp(0.0, 0.25) * 30.0)
 }
 
-/// [`follow_of`] since the last call, one a frame (the keep's).
-fn follow() -> f32 {
+/// Seconds since the last call, one a frame (the keep's).
+fn since_last() -> f32 {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
-    last.map_or(0.04, |t| follow_of(now.duration_since(t).as_secs_f32()))
+    last.map_or(1.0 / 30.0, |t| now.duration_since(t).as_secs_f32())
 }
 
 /// AURA: `LARP_AMBIENT_EDGE=<strength>` (unset: 4; `0`: off): how sharply a texel's light leaves
@@ -577,7 +687,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -591,6 +701,13 @@ cbuffer Set : register(b0) {
     uint chroma_scrub;
     float least;
     float sky_share; float lowest;
+    // AURA: the estimator's ([`estimator_words`]): the slow mean's share of a point's light, how far
+    // in from the picture's edge its light counts for less (of its size, 0 nowhere), what `keep`
+    // and `mean` do (bits 0-1 the texels read of each place: 0 its middle, 1 one in turn, 2 all,
+    // bit 2 steady, bit 3 begin afresh, bits 4-5 the turn), and the steps of this frame: of a
+    // cell, of the place's light up and down and of its colour, and how far off it may be
+    float hold_by; float rim; uint mode; float fresh;
+    float rise; float sink_by; float tint; float slack;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -600,16 +717,15 @@ Texture2D<float> depth : register(t0);
 #define SHARES (2 * CELLS + 1)
 // Then the light of what was far away when something was: the outdoors' as last seen.
 #define OUTDOORS (SHARES + 25 * CELLS)
+// AURA: what `mean` found for `gather`, for the log, and whether `keep` met a number that is none.
+#define HELD (OUTDOORS + 1)
+#define STATS (OUTDOORS + 2)
+#define SPOILT (OUTDOORS + 3)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (PX * PY * 3)
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
-// `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
-// the old 0.2), so a lamp leaving the view darkens the room less.
-#ifndef HOLD
-#define HOLD 0.0
-#endif
 // AURA (`LARP_AMBIENT_EDGE`, [`edge`]): of the four points a texel takes its light between,
 // those farther than 1 / (2 EDGE) of its depth from its plane count for nothing (0: as Darner
 // had it). At a window's edge the dithered pick took the outdoors' point behind the glass for
@@ -617,7 +733,8 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #ifndef EDGE
 #define EDGE 0.0
 #endif
-static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
+// AURA: no number, or past all of them. By its bits: the compiler may take `isnan` for false.
+bool bad(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u); }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -634,59 +751,153 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+    uint slot = at.y * CX + at.x;
     float3 sum = 0;
+    bool spoilt = false;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        // Subtractive feedback removal (`LARP_AMBIENT_ONCE=subtract`): take
-        // off the stand-in's own added indirect light scaled by fixed `-once`
-        // before clamping bright samples (exact at albedo == -once; darker
-        // surfaces lose some direct light/emission, paler ones keep partial
-        // feedback).
-        // AURA: three tenths stay: asphalt sends back a tenth, so nothing was left of it,
-        // and the place grew darker with each pass.
-        if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.3 * c);
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once=1`).
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        // AURA: every texel of the place, or one of them: its middle, or the next in turn. A lamp
+        // smaller than what one texel in four finds was seen in one frame and not in the next.
+        uint2 place = at.xy * 5 + uint2(x, y);
+        uint2 a = place * uint2(w, h) / uint2(CX * 5, CY * 5);
+        uint2 b = max((place + 1) * uint2(w, h) / uint2(CX * 5, CY * 5), a + 1);
+        if ((mode & 3u) == 0u) a = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+        if ((mode & 3u) == 1u) a += (b - a) * uint2((mode >> 4) & 1u, (mode >> 5) & 1u) / 2;
+        if ((mode & 3u) != 2u) b = a + 1;
+        float4 share = cells[SHARES + slot * 25 + y * 5 + x];
+        float3 here = 0;
+        for (uint j = a.y; j < b.y; j++) for (uint i = a.x; i < b.x; i++) {
+            float3 c = radiance[uint2(i, j)];
+            if (bad(c)) { c = 0; spoilt = true; }
+            c = max(c, 0.0);
+            // Subtractive feedback removal (`LARP_AMBIENT_ONCE=subtract`): take
+            // off the stand-in's own added indirect light scaled by fixed `-once`
+            // before clamping bright samples (exact at albedo == -once; darker
+            // surfaces lose some direct light/emission, paler ones keep partial
+            // feedback).
+            // AURA: three tenths stay: asphalt sends back a tenth, so nothing was left of it,
+            // and the place grew darker with each pass.
+            if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.3 * c);
+            // Lamps and glints count, but not for everything.
+            c /= max(1.0, dot(c, LUMA) / 20.0);
+            // Not the stand-in's own light, reflected (`once=1`).
+            here += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        }
+        sum += here / float((b.x - a.x) * (b.y - a.y));
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    sum /= 25.0;
+    if (spoilt) cells[SPOILT] = 1.0;
+    float4 was = cells[slot];
+    if (fresh < 1.0 && (mode & 8u) == 0 && was.a > 0.0 && !bad(was.rgb)) sum = lerp(was.rgb, sum, fresh);
+    // AURA: what has just come in at the picture's edge counts little yet (`rim`). In `a`, so that
+    // whatever is made of the cells is divided by the sum of the weights and loses no light to it.
+    float2 in_by = min(float2(at.xy) + 0.5, float2(CX, CY) - 0.5 - float2(at.xy)) / float2(CX, CY);
+    cells[slot] = float4(sum, rim > 0.0 ? lerp(0.1, 1.0, smoothstep(0.0, rim, min(in_by.x, in_by.y))) : 1.0);
 }
+// The threads of the one group of `mean`, and its sums: of light and weight, of the light far away
+// and its cells, and of the weight at each brightness (a quarter EV each, from 2^-11).
+#define LANES 256
+#define BINS 64
+groupshared float4 lane[LANES];
+groupshared float4 lane_far[LANES];
+groupshared uint bins[BINS];
+float level_of(uint bin) { return exp2((float(bin) + 0.5) / 4.0 - 11.0); }
+// So that black has a logarithm. Under a twentieth of a dim room's mean.
+#define DARK 0.0005
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    // AURA: it falls over about 5 s under a roof and 7 in a street, and rises within the second as
-    // before. A lamp or a lit door going out of view took its light from the whole room at once, the
-    // title's exposure opened on the dark picture, and turning back was a white flash.
-    float sink = dot(now, LUMA) < dot(was.rgb, LUMA) ? ((chroma_scrub & 2u) != 0 ? 0.16 : 0.12) : 1.0;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow * sink) : now, 1.0);
-    float3 distant = 0;
-    uint n = 0;
-    for (uint k = 0; k < CELLS; k++) {
-        if (cells[CELLS + 1 + k].z > 40.0 && any(cells[k].rgb > 0.0)) { distant += cells[k].rgb; n++; }
+[numthreads(LANES, 1, 1)]
+void mean(uint thread : SV_GroupIndex) {
+    bool steady = (mode & 4u) != 0;
+    if (thread < BINS) bins[thread] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float4 mine = 0, mine_far = 0;
+    for (uint i = thread; i < CELLS; i += LANES) {
+        float4 c = cells[i];
+        float weight = steady ? c.a : 1.0;
+        mine += float4(c.rgb * weight, weight);
+        uint bin = uint(clamp((log2(max(dot(c.rgb, LUMA), 1e-9)) + 11.0) * 4.0, 0.0, BINS - 1.0));
+        InterlockedAdd(bins[bin], uint(weight * 256.0 + 0.5));
+        if (cells[CELLS + 1 + i].z > 40.0 && any(c.rgb > 0.0)) mine_far += float4(c.rgb, 1.0);
     }
+    lane[thread] = mine;
+    lane_far[thread] = mine_far;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0) return;
+    float4 sum = 0, distant = 0;
+    for (uint k = 0; k < LANES; k++) {
+        sum += lane[k];
+        distant += lane_far[k];
+    }
+    float3 now = sum.rgb / max(sum.w, 1e-6);
+    float4 was = cells[CELLS];
+    bool had = was.a > 0.0 && !bad(was.rgb) && (mode & 8u) == 0;
+    float has = dot(now, LUMA), old = dot(was.rgb, LUMA);
+    // What `gather` does to the light of the cells: adds `held.rgb`, and takes none brighter than `held.a`.
+    float4 held = float4(0, 0, 0, 1e30);
+    float clipped = 0.0;
+    if (steady) {
+        // AURA: the place's light goes up and down in time, whatever the picture shows: all that
+        // the cells give together is kept within `slack` of a level that follows it in EV, up over
+        // `rise` and down over `sink_by`. A lit hall coming in at the edge made a whole kitchen
+        // white in 0.15 s, and left it black as it went.
+        float level_now = has;
+        float3 hue = has > 1e-6 ? now / has : 1.0;
+        if (had) {
+            float from = log2(old + DARK), to = log2(has + DARK);
+            level_now = max(exp2(lerp(from, to, to > from ? rise : sink_by)) - DARK, 0.0);
+            // Its colour apart, slower: a neon sign or a police light does not tint the street at once.
+            if (old > 1e-6) hue = has > 1e-6 ? lerp(was.rgb / old, hue, tint) : was.rgb / old;
+        }
+        was.rgb = level_now * hue;
+        if (has > level_now * slack) {
+            // Too much: the brightest cells are held to one brightness, such that the sum fits; what
+            // was lit before the bright thing came in keeps its own light.
+            float whole = 0.0, above = 0.0, under = 0.0;
+            for (uint n = 0; n < BINS; n++) {
+                above += bins[n];
+                whole += bins[n] * level_of(n);
+            }
+            float all = above, want = whole * (level_now * slack / has);
+            for (uint m = 0; m < BINS; m++) {
+                if (under + above * level_of(m) >= want) {
+                    held.a = (want - under) / max(above, 1.0);
+                    break;
+                }
+                under += bins[m] * level_of(m);
+                above -= bins[m];
+            }
+            clipped = held.a < 1e29 ? above / max(all, 1.0) : 0.0;
+        } else if (has * slack < level_now) {
+            // Too little: what left the picture still lights the place, from no direction. Not by all
+            // that is missing: what is still seen is what was far from it and had less than the mean
+            // (with all of it a wall grew brighter as the lit hall beside it went out of view).
+            held.rgb = was.rgb * (0.4 * (1.0 - has * slack / level_now));
+        }
+    } else {
+        // AURA: it falls over about 5 s under a roof and 7 in a street, and rises within the second as
+        // before. A lamp or a lit door going out of view took its light from the whole room at once, the
+        // title's exposure opened on the dark picture, and turning back was a white flash.
+        float sink = has < old ? ((chroma_scrub & 2u) != 0 ? 0.16 : 0.12) : 1.0;
+        was.rgb = had ? lerp(was.rgb, now, follow * sink) : now;
+    }
+    cells[CELLS] = float4(was.rgb, 1.0);
+    cells[HELD] = held;
+    cells[STATS] = float4(has, dot(was.rgb, LUMA), clipped, cells[STATS].w + cells[SPOILT].x);
+    cells[SPOILT] = 0.0;
     // Facing a wall there is none: what was seen last stays.
-    if (n >= CELLS / 50) {
+    if (distant.w >= CELLS / 50) {
         // It falls slowly (about 13 s): turned from a sunlit street to a shaded front, the shade
         // lost its light within a second, and the title's exposure opened on the dark picture
         // until windows and figures were white. AURA: however far it falls. A drop of over 30
         // times went at once as "another time or place", but down a parking ramp the dark far end
         // is that, seconds before the grid sees the roof; then the roof kept the ramp's light.
         float4 before = cells[OUTDOORS];
-        float3 seen_now = distant / n;
+        float3 seen_now = distant.rgb / distant.w;
         float less = dot(seen_now, LUMA) / max(dot(before.rgb, LUMA), 1e-6);
-        float rate = less < 1.0 ? follow * 0.06 : follow;
+        float rate = less < 1.0 ? follow * 0.06 : steady ? min(rise, follow) : follow;
         // AURA: under a roof it does not fall. Down a long ramp or tunnel what is far is the
         // tunnel itself, and within seconds the street's light was the tunnel's, its share gone.
         if ((chroma_scrub & 2u) != 0 && less < 1.0) rate = 0.0;
-        cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, seen_now, rate) : seen_now, 1.0);
+        cells[OUTDOORS] = float4(before.a > 0.0 && !bad(before.rgb) ? lerp(before.rgb, seen_now, rate) : seen_now, 1.0);
     }
 }
 #endif
@@ -711,14 +922,16 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     // A metre: nearer, a figure before the eye was half of its own surroundings and lit itself.
     float r2 = 1.0 + 0.0025 * p.z * p.z;
+    float4 held = cells[HELD];
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
+        L *= min(1.0, held.a / max(dot(L, LUMA), 1e-9));
         float3 d = c.xyz - p;
         float dd = dot(d, d);
-        float w = c.w / (dd + r2);
+        float w = c.w * cells[i].a / (dd + r2);
         float3 dir = d / sqrt(dd + 0.25 * r2);
         whole += w;
         toward += w * dir;
@@ -731,9 +944,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
     light /= whole;
     toward /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(red / whole - light.r * toward, light.r + held.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g + held.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b + held.b);
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
 }
@@ -787,7 +1000,7 @@ float beside(int2 p, uint w, uint h) {
         int2 q = p + int2(x, y);
         if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
         float3 c = reflected[q];
-        if (any(isnan(c)) || any(isinf(c)) || dot(c, LUMA) <= 0.0) continue;
+        if (bad(c) || dot(c, LUMA) <= 0.0) continue;
         sum += dot(c, LUMA);
         n++;
     }
@@ -838,10 +1051,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = lerp(found, cells[CELLS].rgb, hold_by) * level;
+    found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    was = bad(was) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     was *= min(1.0, min(dot(found, LUMA), 1.5 * beside(at.xy, w, h)) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -859,7 +1072,7 @@ float beside(int2 p, uint w, uint h) {
         int2 q = p + int2(x, y);
         if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
         float3 c = reflected[q];
-        if (any(isnan(c)) || any(isinf(c)) || dot(c, LUMA) <= 0.0) continue;
+        if (bad(c) || dot(c, LUMA) <= 0.0) continue;
         sum += dot(c, LUMA);
         n++;
     }
@@ -883,15 +1096,15 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
         uint at0 = (q.y * PX + q.x) * 3;
         float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        found = lerp(seen_there, found, MEAN_SHARE);
+        found = lerp(seen_there, found, hold_by);
     }
     found *= level;
     // AURA: in a street no less than a little of the light far away (`strength`, in this pass):
     // dark paint is seen by what it reflects, and between lamps a car was a black shape.
     found = max(found, cells[OUTDOORS].rgb * strength);
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    was = bad(was) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     was *= min(1.0, min(dot(found, LUMA), 1.5 * beside(at.xy, w, h)) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -916,7 +1129,7 @@ void spread(uint3 at : SV_DispatchThreadID) {
         int2 q = int2(at.xy) + int2(x, y);
         if (any(q < 0) || q.x >= int(w) || q.y >= int(h)) continue;
         float3 c = reflected[q];
-        if (any(c > 0.0) && !any(isnan(c)) && !any(isinf(c))) { sum += c; n++; }
+        if (any(c > 0.0) && !bad(c)) { sum += c; n++; }
     }
     if (n > 0.0) reflected[at.xy] = sum / n;
 }
@@ -1011,12 +1224,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
+    found = lerp(found, cells[CELLS].rgb, hold_by) * level * open;
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     found = max(found, max(cells[OUTDOORS].rgb * sky_share, lowest) * open);
-    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
-    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+    was = bad(was) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped. Seen on an RTX 5080 as a purple-blue glow on a lit
     // sheet of paper in the prison cell; not an AMD-only fault.
@@ -1067,15 +1280,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 16;
+const WORDS: usize = 24;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 const SKY_SHARE: usize = 14;
 const LOWEST: usize = 15;
+const HOLD_BY: usize = 16;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+// The last three: `HELD`, `STATS` and `SPOILT` in the shaders.
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + 3) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1119,7 +1334,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define HOLD {:?}\n#define EDGE {:?}\n{SOURCE}", hold(), edge()),
+            &format!("#define {part}\n#define EDGE {:?}\n{SOURCE}", edge()),
             entry,
             s!("cs_5_1"),
         )?;
@@ -1565,18 +1780,19 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     let outdoors = crate::rtproxy::outdoors();
-    let far_light = 0.15 * outdoors.unwrap_or(0.0);
+    let far_light = far_light_share() * outdoors.unwrap_or(0.0);
     for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors), far_light]) {
         *to = v.to_bits();
     }
+    words[HOLD_BY..].copy_from_slice(&estimator_words(estimator(), tune(), 0.0, 0));
     bound_pass(list, pass, bound, views, words);
     true
 }
 
 /// Records `pso`, a pass over the reflections' image alone, with `words` for its constants.
-fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &Views, words: [u32; 12]) {
+fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &Views, words: [u32; WORDS]) {
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just used the image through this view, so its texture is in the
@@ -1585,7 +1801,7 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1604,13 +1820,17 @@ pub(crate) mod exposure {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// `PS_CalculateExposure`'s hash.
-    const PROGRAM: &str = "00fae01469d3945d";
-    /// Where the mean's copy lies behind the texel's row.
+    pub(crate) const PROGRAM: &str = "00fae01469d3945d";
+    /// Where the copy of `HELD` and `STATS` lies behind the texel's row, and where they are in the cells.
     const MEAN_AT: u64 = 256;
+    const HELD_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 
     /// Copies of each are wanted for the next line.
     static TEXEL: AtomicBool = AtomicBool::new(false);
     static MEAN: AtomicBool = AtomicBool::new(false);
+    /// Texels copied so far, and the draws of the program whose target was not as expected.
+    static COPIED: AtomicU32 = AtomicU32::new(0);
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
 
     struct Back(ID3D12Resource, *const u8);
     // SAFETY: a free-threaded object and its mapping, which lives as long.
@@ -1621,7 +1841,7 @@ pub(crate) mod exposure {
     fn back() -> Option<&'static Back> {
         static BACK: OnceLock<Option<Back>> = OnceLock::new();
         BACK.get_or_init(|| {
-            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, MEAN_AT + 16)?;
+            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, MEAN_AT + 32)?;
             let mut at = std::ptr::null_mut();
             // SAFETY: a read-back buffer may stay mapped.
             unsafe { buffer.Map(0, None, Some(&mut at)) }.ok()?;
@@ -1636,17 +1856,18 @@ pub(crate) mod exposure {
         TEXEL.load(Relaxed)
     }
 
-    /// After the exposure's draw (stages `hashes`) into `target`, a texel of four half floats.
-    pub(crate) fn note_texel<'a>(list: &HostList, mut hashes: impl Iterator<Item = &'a str>, target: &ID3D12Resource) {
+    /// After the exposure's draw ([`PROGRAM`]) into `target`, a texel of four half floats.
+    pub(crate) fn note_texel(list: &HostList, target: &ID3D12Resource) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
-        if !hashes.any(|h| h == PROGRAM) || !TEXEL.swap(false, Relaxed) {
-            return;
-        }
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { target.GetDesc() };
-        let Some(back) = back().filter(|_| desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.SampleDesc.Count == 1) else {
+        if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.SampleDesc.Count != 1 {
+            if REFUSED.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(format = desc.Format.0, samples = desc.SampleDesc.Count, "exposure: its target is not four half floats, not read");
+            }
             return;
-        };
+        }
+        let Some(back) = back().filter(|_| TEXEL.swap(false, Relaxed)) else { return };
         let [there, home] = crate::barriers::from_target(target);
         crate::barriers::record_textures(&list.list, &[there]);
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1670,6 +1891,15 @@ pub(crate) mod exposure {
         // SAFETY: an open list; locations of live resources in the states a copy needs.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&texel)) };
         crate::barriers::record_textures(&list.list, &[home]);
+        COPIED.fetch_add(1, Relaxed);
+    }
+
+    /// The EV now and the EV it goes to of a texel, if they can be those of an exposure.
+    pub(super) fn evs(texel: [u16; 4]) -> Option<(f32, f32)> {
+        let [scale, now, target, _] = texel.map(crate::primitive::half_to_f32);
+        let sound = [scale, now, target].iter().all(|v| v.is_finite()) && now.abs() <= 32.0 && target.abs() <= 32.0;
+        // Its first channel is two to the EV now; nothing but the program's own texel keeps to that.
+        (sound && scale > 0.0 && (scale.log2() - now).abs() < 0.1).then_some((now, target))
     }
 
     /// After the keep made the mean: once a second the last line's numbers are said and the next
@@ -1678,20 +1908,32 @@ pub(crate) mod exposure {
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+            if let Some(ago) = last.map(|t| t.elapsed().as_secs_f32()).filter(|s| *s < 1.0) {
+                // Its draw comes once a frame: past some frames every draw would be looked at for nothing.
+                if ago > 0.25 {
+                    TEXEL.store(false, Relaxed);
+                }
                 return;
             }
             let first = last.replace(std::time::Instant::now()).is_none();
             if !first && let Some(back) = back() {
                 // SAFETY: inside the mapped buffer, aligned; the card writes whole numbers.
-                let (texel, mean) = unsafe {
-                    (back.1.cast::<[u16; 4]>().read_volatile(), back.1.add(MEAN_AT as usize).cast::<[f32; 4]>().read_volatile())
+                let (texel, [held, stats]) = unsafe {
+                    (back.1.cast::<[u16; 4]>().read_volatile(), back.1.add(MEAN_AT as usize).cast::<[[f32; 4]; 2]>().read_volatile())
                 };
-                let [_, now, target, _] = texel.map(crate::primitive::half_to_f32);
-                let luma = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2];
+                let exposure = match (COPIED.load(Relaxed), REFUSED.load(Relaxed), evs(texel)) {
+                    (0, 0, _) => "not read (its draw was not met)".to_owned(),
+                    (0, n, _) => format!("not read ({n} draws into another kind of target)"),
+                    (_, _, Some((now, target))) => format!("exp_curr={now:.2} exp_target={target:.2} EV"),
+                    (_, _, None) => format!("not valid (raw {texel:04x?})"),
+                };
                 let outdoors = crate::rtproxy::outdoors();
+                let [seen, level, clipped, spoilt] = stats;
                 tracing::info!(
-                    "exposure: exp_curr={now:.2} exp_target={target:.2} avg_luma={luma:.4} under_roof={} outdoors={:.2}",
+                    "exposure: {exposure} | light: {:?} seen={seen:.4} avg_luma={level:.4} held_back={:.0}% filled={:.4} bad_frames={spoilt:.0} under_roof={} outdoors={:.2}",
+                    estimator(),
+                    clipped * 100.0,
+                    0.2126 * held[0] + 0.7152 * held[1] + 0.0722 * held[2],
                     covered(outdoors),
                     outdoors.unwrap_or(-1.0)
                 );
@@ -1716,7 +1958,7 @@ pub(crate) mod exposure {
         // SAFETY: an open list; the cells are in the unordered access state the pass left.
         unsafe {
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.list.CopyBufferRegion(&back.0, MEAN_AT, cells, CELLS * 16, 16);
+            list.list.CopyBufferRegion(&back.0, MEAN_AT, cells, HELD_AT, 32);
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         }
     }
@@ -1743,7 +1985,7 @@ pub(crate) fn spread_water(list: &HostList, views: &Views) -> bool {
     let Some(spread) = &pass.spread else { return false };
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    bound_pass(list, pass, spread, views, [0; 12]);
+    bound_pass(list, pass, spread, views, [0; WORDS]);
     true
 }
 
@@ -1762,7 +2004,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             (miss_share(s.share, outdoors), sky_reflected(s.sky, outdoors))
         }
         (Role::Miss, _, None) => return false,
-        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        // (The resolve for the points alone: reflections read them.)
+        (Role::Radiance | Role::Resolve, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
@@ -1792,7 +2035,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = if role == Role::Radiance { follow() } else { 0.0 }.to_bits();
+    let (dt, turn) = if role == Role::Radiance {
+        static TURN: AtomicU32 = AtomicU32::new(0);
+        (since_last(), TURN.fetch_add(1, AtomicOrdering::Relaxed))
+    } else {
+        (0.0, 0)
+    };
+    words[8] = follow_of(dt).to_bits();
+    words[HOLD_BY..].copy_from_slice(&estimator_words(estimator(), tune(), dt, turn));
     let outdoors = crate::rtproxy::outdoors();
     let (sky_share, lowest, of_air, of_alpha, most) =
         by_place(outdoors, floor(), sky(), most, larp_shader::soft_rt());
@@ -1803,6 +2053,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = once_by_place(once_word(once()), outdoors).to_bits();
     words[12] = u32::from(chroma_scrub()) | u32::from(covered(outdoors)) << 1;
     words[LEAST] = least.to_bits();
+    if role == Role::Resolve {
+        RENDERED.store(u64::from(views.depth_size[0]) << 32 | u64::from(views.depth_size[1]), AtomicOrdering::Relaxed);
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1835,7 +2088,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if level > 0.0 || constant > 0.0 {
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1849,6 +2104,413 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     true
 }
 
+
+/// The passes run on a card (no title): a picture and its depth in, the cells and points out.
+#[cfg(test)]
+mod on_a_card {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    const W: usize = 640;
+    const H: usize = 360;
+    const PITCH: usize = W * 16;
+
+    struct Rig {
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        allocator: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        done: u64,
+        pass: Pass,
+        heap: ID3D12DescriptorHeap,
+        step: u64,
+        picture: ID3D12Resource,
+        _depth: ID3D12Resource,
+        up: ID3D12Resource,
+        back: ID3D12Resource,
+        clock: ID3D12QueryHeap,
+        /// Milliseconds of the last frame's keep, mean and gather.
+        took: [f64; 3],
+        turn: u32,
+    }
+
+    fn resource(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, texture: bool, size: u64) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: if texture { D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { D3D12_RESOURCE_DIMENSION_BUFFER },
+            Width: if texture { W as u64 } else { size },
+            Height: if texture { H as u32 } else { 1 },
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: if texture { DXGI_FORMAT_R32G32B32A32_FLOAT } else { DXGI_FORMAT_UNKNOWN },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: if texture { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { D3D12_TEXTURE_LAYOUT_ROW_MAJOR },
+            Flags: if kind == D3D12_HEAP_TYPE_DEFAULT { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            ..Default::default()
+        };
+        let state = match kind {
+            D3D12_HEAP_TYPE_UPLOAD => D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_HEAP_TYPE_READBACK => D3D12_RESOURCE_STATE_COPY_DEST,
+            _ => D3D12_RESOURCE_STATE_COMMON,
+        };
+        let mut made = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        // SAFETY: a plain creation.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+        made.unwrap()
+    }
+
+    impl Rig {
+        /// `None` on a PC without a card.
+        fn new() -> Option<Self> {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: plain creations on a device of the test's own.
+            unsafe {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                let device = device?;
+                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).ok()?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).ok()?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).ok()?;
+                let pass = make(&device, |bytes| Some(resource(&device, D3D12_HEAP_TYPE_DEFAULT, false, bytes))).expect("the passes");
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .ok()?;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                let picture = resource(&device, D3D12_HEAP_TYPE_DEFAULT, true, 0);
+                let depth = resource(&device, D3D12_HEAP_TYPE_DEFAULT, true, 0);
+                let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                device.CreateUnorderedAccessView(&picture, None::<&ID3D12Resource>, None, cpu);
+                cpu.ptr += step as usize;
+                device.CreateShaderResourceView(&depth, None, cpu);
+                let up = resource(&device, D3D12_HEAP_TYPE_UPLOAD, false, (PITCH * H) as u64);
+                let back = resource(&device, D3D12_HEAP_TYPE_READBACK, false, CELL_BYTES + POINT_BYTES + 64);
+                let mut clock: Option<ID3D12QueryHeap> = None;
+                device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 4, NodeMask: 0 }, &mut clock).ok()?;
+                let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let mut rig = Self {
+                    device, queue, allocator, list, fence, done: 0, pass, heap, step: step.into(), picture, _depth: depth.clone(), up, back, clock: clock?, took: [0.0; 3], turn: 0,
+                };
+                // A room: walls about four metres away.
+                rig.fill(&depth, |x, _| [0.1 / (3.0 + 2.0 * x as f32 / W as f32), 0.0, 0.0]);
+                rig.run();
+                Some(rig)
+            }
+        }
+
+        fn fill(&mut self, to: &ID3D12Resource, texel: impl Fn(usize, usize) -> [f32; 3]) {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: our upload buffer, idle (each run is waited for); an open list.
+            unsafe {
+                self.up.Map(0, None, Some(&mut at)).unwrap();
+                let texels = std::slice::from_raw_parts_mut(at.cast::<[f32; 4]>(), W * H);
+                for (i, t) in texels.iter_mut().enumerate() {
+                    let [r, g, b] = texel(i % W, i / W);
+                    *t = [r, g, b, 1.0];
+                }
+                self.up.Unmap(0, None);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: W as u32, Height: H as u32, Depth: 1, RowPitch: PITCH as u32 },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(to),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+        }
+
+        /// Sends the list and waits for it; everything is in the common state again after it.
+        fn run(&mut self) {
+            // SAFETY: our own list, queue and fence.
+            unsafe {
+                self.list.Close().unwrap();
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+                self.done += 1;
+                self.queue.Signal(&self.fence, self.done).unwrap();
+                self.fence.SetEventOnCompletion(self.done, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                self.device.GetDeviceRemovedReason().unwrap();
+                self.allocator.Reset().unwrap();
+                self.list.Reset(&self.allocator, None).unwrap();
+            }
+        }
+
+        fn show(&mut self, texel: impl Fn(usize, usize) -> [f32; 3]) {
+            let picture = self.picture.clone();
+            self.fill(&picture, texel);
+            self.run();
+        }
+
+        /// Writes `value` over a cell, as a frame gone wrong might.
+        fn poison(&mut self, cell: u64, value: [f32; 4]) {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: as in `fill`.
+            unsafe {
+                self.up.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<[f32; 4]>().write(value);
+                self.up.Unmap(0, None);
+                self.list.CopyBufferRegion(&self.pass.cells, cell * 16, &self.up, 0, 16);
+            }
+            self.run();
+        }
+
+        /// A frame of `dt` seconds of the estimator `kind`: the keep, the mean, the points.
+        fn frame(&mut self, kind: Estimator, tune: Tune, dt: f32) {
+            let mut words = [0u32; WORDS];
+            for (at, v) in [(4, 0.1f32), (5, 0.45), (8, follow_of(dt))] {
+                words[at] = v.to_bits();
+            }
+            (words[6], words[7]) = (W as u32, H as u32);
+            words[HOLD_BY..].copy_from_slice(&estimator_words(kind, tune, dt, self.turn));
+            self.turn += 1;
+            let l = &self.list;
+            // SAFETY: an open list; live views, buffers and pipelines.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+                let table = self.heap.GetGPUDescriptorHandleForHeapStart();
+                l.SetComputeRootSignature(&self.pass.root);
+                l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table.ptr + self.step });
+                l.SetComputeRootDescriptorTable(2, table);
+                l.SetComputeRootUnorderedAccessView(3, self.pass.cells.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, self.pass.points.GetGPUVirtualAddress());
+                // The places before the mean, as in the title from its second frame on.
+                for (n, (pso, x, y)) in [(&self.pass.place, 8, 9), (&self.pass.keep, 8, 9), (&self.pass.mean, 1, 1), (&self.pass.gather, 20, 45)].into_iter().enumerate() {
+                    if n > 0 {
+                        l.EndQuery(&self.clock, D3D12_QUERY_TYPE_TIMESTAMP, n as u32 - 1);
+                    }
+                    l.SetPipelineState(pso);
+                    l.Dispatch(x, y, 1);
+                    uav_barrier(l);
+                }
+                l.EndQuery(&self.clock, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                l.ResolveQueryData(&self.clock, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &self.back, CELL_BYTES + POINT_BYTES);
+            }
+            self.run();
+            // SAFETY: implicit promotion from the common state; our read-back buffer.
+            unsafe {
+                self.list.CopyBufferRegion(&self.back, 0, &self.pass.cells, 0, CELL_BYTES);
+                self.list.CopyBufferRegion(&self.back, CELL_BYTES, &self.pass.points, 0, POINT_BYTES);
+            }
+            self.run();
+            let hz = unsafe { self.queue.GetTimestampFrequency() }.unwrap() as f64;
+            let ticks = self.read::<u64>(CELL_BYTES + POINT_BYTES, 4);
+            self.took = std::array::from_fn(|n| ticks[n + 1].saturating_sub(ticks[n]) as f64 * 1e3 / hz);
+        }
+
+        fn read<T: Copy>(&self, from: u64, n: usize) -> Vec<T> {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: inside the read-back buffer, written by a run that is done.
+            unsafe {
+                self.back.Map(0, None, Some(&mut at)).unwrap();
+                let out = std::slice::from_raw_parts(at.cast::<u8>().add(from as usize).cast::<T>(), n).to_vec();
+                self.back.Unmap(0, None);
+                out
+            }
+        }
+
+        fn cell(&self, at: u64) -> [f32; 4] {
+            self.read(at * 16, 1)[0]
+        }
+
+        /// The mean light the surfaces in the left third of the picture get, as `raise` gives it
+        /// them (the points' and the slow level's share).
+        fn at_left(&self, kind: Estimator, tune: Tune) -> f32 {
+            let hold = f32::from_bits(estimator_words(kind, tune, 0.0, 0)[0]);
+            let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let points = self.read::<[f32; 4]>(CELL_BYTES, 160 * 90 * 3);
+            let of = |x: usize, y: usize| std::array::from_fn(|c| points[(y * 160 + x) * 3 + c][3]);
+            let sum: f32 = (0..90).flat_map(|y| (0..53).map(move |x| (x, y))).map(|(x, y)| luma(of(x, y))).sum();
+            let slow = self.cell(CELLS);
+            sum / (90.0 * 53.0) * (1.0 - hold) + luma([slow[0], slow[1], slow[2]]) * hold
+        }
+    }
+
+    const TUNE: Tune = Tune { hold: 0.35, rim: 0.15, rise: 1.2, sink: 2.5, slack: 0.25, sample: 2 };
+    /// The whole course of a visit, for each estimator and for other numbers.
+    #[test]
+    #[ignore]
+    fn light_courses() {
+        let Some(mut rig) = Rig::new() else { return };
+        for (name, kind, tune) in [
+            ("legacy", Estimator::Legacy, TUNE),
+            ("darner", Estimator::Darner, TUNE),
+            ("stabilized", Estimator::Stabilized, TUNE),
+            ("hold 0.5", Estimator::Stabilized, Tune { hold: 0.5, ..TUNE }),
+            ("rim 0", Estimator::Stabilized, Tune { rim: 0.0, ..TUNE }),
+        ] {
+            rig.show(kitchen(0.0));
+            rig.frame(kind, tune, 2.0);
+            let mut line = format!("{name}:");
+            for (hall, seconds) in [(0.1, 0.25), (0.3, 5.0), (0.1, 0.25), (0.0, 6.0)] {
+                rig.show(kitchen(hall));
+                for n in 0..(seconds * 16.0) as usize {
+                    rig.frame(kind, tune, 1.0 / 16.0);
+                    if n == 3 || n % 16 == 15 {
+                        line += &format!(" {:.3}", rig.at_left(kind, tune));
+                    }
+                }
+                line += " |";
+            }
+            println!("{line}");
+        }
+    }
+
+    const HELD: u64 = 2 * CELLS + 1 + 25 * CELLS + 1;
+
+    /// The kitchen of the v10 recordings: dim walls and a small lamp, and a white hall that takes the
+    /// right `hall` of the picture.
+    fn kitchen(hall: f32) -> impl Fn(usize, usize) -> [f32; 3] {
+        move |x, y| {
+            if x as f32 >= W as f32 * (1.0 - hall) {
+                [2.0, 1.9, 1.7]
+            } else if (100..130).contains(&x) && (40..60).contains(&y) {
+                [0.8, 0.6, 0.4]
+            } else {
+                [0.02, 0.02, 0.018]
+            }
+        }
+    }
+
+    /// The light at the left over a visit of the hall: before it, 0.2 s after it came in, 8 s
+    /// after, 0.2 s after it left and 10 s after.
+    fn visit(rig: &mut Rig, kind: Estimator, tune: Tune, rate: f32) -> [f32; 5] {
+        let dt = 1.0 / rate;
+        rig.show(kitchen(0.0));
+        rig.frame(kind, tune, 2.0);
+        let mut out = [0.0; 5];
+        for (n, (hall, seconds)) in [(0.0, 8.0), (0.3, 0.2), (0.3, 8.0), (0.0, 0.2), (0.0, 10.0)].into_iter().enumerate() {
+            rig.show(kitchen(hall));
+            for _ in 0..(seconds * rate).round() as usize {
+                rig.frame(kind, tune, dt);
+            }
+            out[n] = rig.at_left(kind, tune);
+        }
+        out
+    }
+
+    /// The bug of v9 and v10, and that what is cured is the jump: the light the place comes to rest
+    /// at is the same.
+    #[test]
+    fn a_lit_hall_coming_in_does_not_light_the_kitchen_at_once() {
+        let Some(mut rig) = Rig::new() else { return };
+        let old = visit(&mut rig, Estimator::Legacy, TUNE, 16.0);
+        let new = visit(&mut rig, Estimator::Stabilized, TUNE, 16.0);
+        println!("legacy {old:?}\nstabilized {new:?}");
+        assert!(old[1] > 2.5 * old[0], "the rig does not show the bug: {old:?}");
+        assert!(new[1] < 1.6 * new[0], "{new:?}");
+        assert!((new[2] / old[2] - 1.0).abs() < 0.35, "{new:?} {old:?}");
+        assert!(old[3] < 0.75 * old[2], "{old:?}");
+        assert!((0.75..1.1).contains(&(new[3] / new[2])), "{new:?}");
+        // And the hall's light is gone ten seconds later (v10's was not).
+        assert!((new[4] / new[0] - 1.0).abs() < 0.2, "{new:?}");
+    }
+
+    #[test]
+    fn the_same_after_the_same_time_at_any_rate() {
+        let Some(mut rig) = Rig::new() else { return };
+        let at = [30.0, 60.0, 144.0].map(|rate| {
+            rig.show(kitchen(0.0));
+            rig.frame(Estimator::Stabilized, TUNE, 2.0);
+            rig.show(kitchen(0.3));
+            for _ in 0..rate as usize {
+                rig.frame(Estimator::Stabilized, TUNE, 1.0 / rate);
+            }
+            rig.at_left(Estimator::Stabilized, TUNE)
+        });
+        println!("{at:?}");
+        assert!(at.iter().all(|v| (v / at[0] - 1.0).abs() < 0.1), "{at:?}");
+    }
+
+    /// Nothing is lost to the weights of the edges: an even picture gives its own light back.
+    #[test]
+    fn an_even_picture_keeps_its_light() {
+        let Some(mut rig) = Rig::new() else { return };
+        for value in [0.0, 0.0002, 0.02, 1.5] {
+            rig.show(|_, _| [value; 3]);
+            rig.frame(Estimator::Stabilized, TUNE, 2.0);
+            for _ in 0..60 {
+                rig.frame(Estimator::Stabilized, TUNE, 0.05);
+            }
+            let got = rig.at_left(Estimator::Stabilized, TUNE);
+            assert!((got - value).abs() <= 0.03 * value + 1e-6, "{value}: {got}");
+        }
+    }
+
+    /// Infinities and numbers that are none, in the picture and in what is kept: gone in a frame.
+    #[test]
+    fn a_spoilt_frame_is_got_over() {
+        let Some(mut rig) = Rig::new() else { return };
+        for kind in [Estimator::Legacy, Estimator::Darner, Estimator::Stabilized] {
+            rig.show(|x, y| match (x * 7 + y * 13) % 97 {
+                0 => [f32::NAN, 0.1, 0.1],
+                1 => [0.1, f32::INFINITY, 0.1],
+                2 => [-1e30, 0.1, f32::NEG_INFINITY],
+                _ => [0.1; 3],
+            });
+            rig.poison(CELLS, [f32::NAN, f32::INFINITY, 0.0, 1.0]);
+            rig.poison(HELD - 1, [f32::NAN; 4]);
+            rig.poison(5, [f32::NAN, f32::NAN, f32::NAN, 1.0]);
+            rig.frame(kind, TUNE, 0.05);
+            let got = rig.at_left(kind, TUNE);
+            assert!(got.is_finite() && (0.05..0.15).contains(&got), "{kind:?}: {got}");
+            assert!(rig.read::<[f32; 4]>(0, CELLS as usize).iter().flatten().all(|v| v.is_finite()), "{kind:?}");
+            assert!(rig.cell(HELD + 1)[3] >= 1.0, "{kind:?}: not counted");
+        }
+    }
+
+    /// A lamp of one texel, seen by every frame that reads all, by every four that read in turn,
+    /// and by none that reads the middles unless it stands on one.
+    #[test]
+    fn a_lamp_of_one_texel_is_seen() {
+        let Some(mut rig) = Rig::new() else { return };
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            rig.show(|x, y| if (x, y) == (324 + dx, 180 + dy) { [10.0; 3] } else { [0.0; 3] });
+            let mut seen = |sample: u32| {
+                (0..4).filter(|_| {
+                    rig.poison(18 * 64 + 32, [0.0; 4]);
+                    rig.frame(Estimator::Stabilized, Tune { sample, ..TUNE }, 0.05);
+                    rig.cell(18 * 64 + 32)[1] > 0.0
+                }).count()
+            };
+            assert_eq!((seen(2), seen(1)), (4, 1), "{dx} {dy}");
+        }
+    }
+
+    /// The card's time for each way of reading (`cargo test -- --ignored --nocapture light_costs`).
+    #[test]
+    #[ignore]
+    fn light_costs() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.show(kitchen(0.3));
+        for (name, kind, sample) in [
+            ("legacy", Estimator::Legacy, 0),
+            ("darner", Estimator::Darner, 2),
+            ("stabilized quarter", Estimator::Stabilized, 0),
+            ("stabilized rotating", Estimator::Stabilized, 1),
+            ("stabilized full", Estimator::Stabilized, 2),
+        ] {
+            let mut took: Vec<[f64; 3]> = (0..200).map(|_| { rig.frame(kind, Tune { sample, ..TUNE }, 0.05); rig.took }).collect();
+            let mut median = |n: usize| { took.sort_by(|a, b| a[n].total_cmp(&b[n])); took[100][n] };
+            println!("{name}: keep {:.3} ms, mean {:.3}, gather {:.3}", median(0), median(1), median(2));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1940,6 +2602,32 @@ mod tests {
     }
 
     #[test]
+    fn the_estimators_settings() {
+        let none = Tune::read(|_| None);
+        assert_eq!((none.rise, none.sink, none.sample), (1.2, 2.5, 2));
+        let odd = Tune::read(|name| Some(if name.ends_with("SAMPLE") { "rotating" } else { "nan" }.into()));
+        assert_eq!(odd, Tune { sample: 1, ..none });
+        assert_eq!(Tune::read(|_| Some("-5".into())).rise, 0.05);
+        // v10's: nothing of the new in it.
+        let old = estimator_words(Estimator::Legacy, none, 0.05, 0);
+        assert_eq!((old[0], old[1], old[2], old[3]), (0.35f32.to_bits(), 0, 0, 1.0f32.to_bits()));
+        // Afresh after a second without a frame.
+        assert_eq!(estimator_words(Estimator::Stabilized, none, 2.0, 0)[2] & 8, 8);
+        // Sixteen frames of a sixteenth come as far as one second at any other rate.
+        let after = |rate: i32, tau: f32| (1.0 - step_of(1.0 / rate as f32, tau)).powi(rate);
+        assert!((after(16, 1.2) - after(144, 1.2)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_texel_that_is_no_exposure_is_told() {
+        // 2^-1.5 and -1.5, to 2.0; then what v10 printed for an unwritten buffer.
+        assert_eq!(exposure::evs([0x35a8, 0xbe00, 0x4000, 0x3c00]), Some((-1.5, 2.0)));
+        assert_eq!(exposure::evs([0, 0xf000, 0, 0]), None);
+        assert_eq!(exposure::evs([0; 4]), None);
+        assert_eq!(exposure::evs([0x7e00; 4]), None);
+    }
+
+    #[test]
     fn specular_settings() {
         assert_eq!(parse_specular(""), None);
         assert_eq!(parse_specular("0"), None);
@@ -2003,6 +2691,7 @@ mod tests {
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
         assert_eq!((names[SKY_SHARE], names[LOWEST]), ("sky_share", "lowest"), "{names:?}");
+        assert_eq!(names[HOLD_BY..], ["hold_by", "rim", "mode", "fresh", "rise", "sink_by", "tint", "slack"]);
     }
 
     /// A figure (reflectance 0.6) that is half of what its own place sees, before dim walls, with

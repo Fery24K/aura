@@ -40,10 +40,12 @@ RWTexture2D<float4> dst : register(u0);
 cbuffer P : register(b0) { uint width; uint height; float most; uint pad; };
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), UAV(u0))"
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// AURA: told by its bits (the compiler may take `isnan` for false), and held to what half floats
+// hold: one such pixel stays in FSR's history and spreads.
+float3 sound(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : clamp(c, 0.0, 65504.0); }
 float bright(int2 q) {
     float3 c = src.Load(int3(clamp(q, int2(0, 0), int2(width, height) - 1), 0)).rgb;
-    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
-    return dot(c, LUMA);
+    return dot(sound(c), LUMA);
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -51,7 +53,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     int2 p = int2(id.xy);
     float4 c = src.Load(int3(p, 0));
-    float3 rgb = any(isnan(c.rgb)) || any(isinf(c.rgb)) ? 0.0 : max(c.rgb, 0.0);
+    float3 rgb = sound(c.rgb);
     float around = 0.0;
     float darkest = 1e30;
     [unroll] for (int y = -1; y <= 1; y++) {
@@ -68,7 +70,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // And a lone dark one, the dots of a black outline: at least half its darkest neighbour. A
     // line keeps its dark (it has dark neighbours).
     if (own < 0.5 * darkest) rgb += 0.5 * darkest - own;
-    dst[p] = float4(rgb, c.a);
+    dst[p] = float4(rgb, sound(c.aaa).x);
 }
 "#;
 
