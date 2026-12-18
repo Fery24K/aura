@@ -34,9 +34,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
-const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// The bytes of a heap. AURA: 4 MB, vodka 0.7.7's slab size, was 16: one copy that lives on
+/// keeps its whole heap, and on a 6 GB card the heaps kept 720 MB for 436 MB of copies alive.
+const HEAP: u64 = 4 << 20;
+/// The largest copy placed: one heap holds 4 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
-        const { assert!(LARGEST <= HEAP / 16) };
+        const { assert!(LARGEST <= HEAP / 4) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
     }
 
@@ -358,8 +359,8 @@ mod tests {
     fn short_lived_copies_are_all_placed() {
         let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
         assert_eq!((placed, committed), (200_000, 0));
-        // The copies of about two heaps alive at the end.
-        assert!(kept <= 3 * HEAP, "kept {kept}");
+        // At most 500 copies of one placement alive at the end, and the heap being filled.
+        assert!(kept <= 500 * ALIGN + HEAP, "kept {kept}");
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
