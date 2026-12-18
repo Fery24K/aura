@@ -1812,5 +1812,24 @@ const FOG_HELD: &[u32] = &[
     Code { len: 27904, fnv: 0xe1e5b920576d194a, every_host: true, from: 0x6cd0, to: 0x6d00, words: &[0xD507_0068, 0x0000_562A, 0x84A9_2A29, 0x8029_FF29, 0x0100_0000, 0xBF08_2928, 0x8529_F2FF, 0x3ECC_CCCD, 0x0EC4_C429, 0x0ECE_CE29, 0x0ED0_D029, 0xBF82_FAC2] },
     Code { len: 25344, fnv: 0x4fb7e79d190ba555, every_host: true, from: 0x5140, to: 0x5148, words: &[0xBF82_0463] }, // PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7
     Code { len: 25344, fnv: 0x4fb7e79d190ba555, every_host: true, from: 0x62d0, to: 0x6300, words: &[0xD507_0071, 0x0000_2612, 0x8491_1211, 0x8011_FF11, 0x0100_0000, 0xBF08_1110, 0x8511_F2FF, 0x3ECC_CCCD, 0x0EDC_DC11, 0x0EE0_E011, 0x0EE2_E211, 0xBF82_FB92] },
+    // PS_CalculateExposure: its bound on brightening (the larger of s24, s25, in EV) up by its
+    // span, at most 1 EV. Out of the sun into a covered lane or garage the picture was black
+    // while the title's exposure sat at that bound; without rays there is less light in the
+    // shade to open on. A span of none (an exposure held, as in cutscenes) stays held, and
+    // the bound on darkening is the title's, so the sun is as it was.
+    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x1cc, to: 0x1d4, words: &[0xBF82_0078, 0xBF80_0000] }, // s_branch to the padding
+    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x3b0, to: 0x3d8, words: &[0xD510_0007, 0x0000_3218, 0xD50F_0008, 0x0000_3218, 0x0812_1107, 0x1E12_12F2, 0x060E_1307, 0xD557_0006, 0x041E_1103, 0xBF82_FF7F] }, // v_max_f32 v7, s24, s25; v_min_f32 v8, s24, s25; v9 = min(v7 - v8, 1.0); v7 += v9; v_med3_f32 v6, v3, v8, v7; s_branch back
+    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x204, to: 0x20c, words: &[0xD557_0000, 0x041E_1100] }, // v_med3_f32 v0, v0, v8, v7
+    Code { len: 1088, fnv: 0xe73514550bed8f45, every_host: true, from: 0x298, to: 0x2a0, words: &[0xD557_000A, 0x041E_1104] }, // v_med3_f32 v10, v4, v8, v7
+    // CS_Sharpen, PS_Sharpen: the title's sharpening, the picture plus a multiple of
+    // (4 x the pixel - its four neighbours), with no bound but 0. Where a dark figure stands
+    // before a bright wall its edge pixel came out black, a line FSR then doubled: the dark
+    // outline round Jason. Each channel is now held between the least and the most of the five
+    // (as AMD's RCAS holds it), so a texture is as sharp and a silhouette has no ring.
+    // Per channel: T = fma(c, 4, -l) - u - r - d; mn, mx of the five; out = med3(fma(s, T, c), mn, mx).
+    Code { len: 576, fnv: 0xdd3edbb2d2dd42cc, every_host: true, from: 0x12c, to: 0x184, words: &[0xBF8C_C07F, 0xD54B_0005, 0x843D_ED15, 0x080A_2105, 0x080A_0105, 0x080A_0305, 0xD551_0007, 0x0402_210F, 0xD551_0007, 0x0456_0307, 0xD554_0008, 0x0402_210F, 0xD554_0008, 0x0456_0308, 0xD54B_0005, 0x0456_0A08, 0xD557_0000, 0x0422_0F05, 0xBF82_0009, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000] }, // CS_Sharpen
+    Code { len: 576, fnv: 0xdd3edbb2d2dd42cc, every_host: true, from: 0x19c, to: 0x228, words: &[0xD54B_0005, 0x8439_ED14, 0x080A_2505, 0x080A_1305, 0x080A_1505, 0xD551_0007, 0x0426_250E, 0xD551_0007, 0x0452_1507, 0xD554_0008, 0x0426_250E, 0xD554_0008, 0x0452_1508, 0xD54B_0005, 0x0452_0A08, 0xD557_0001, 0x0422_0F05, 0xD54B_0005, 0x8435_ED13, 0x080A_2305, 0x080A_1705, 0x080A_1905, 0xD551_0007, 0x042E_230D, 0xD551_0007, 0x044E_1907, 0xD554_0008, 0x042E_230D, 0xD554_0008, 0x044E_1908, 0xD54B_0005, 0x044E_0A08, 0xD557_0004, 0x0422_0F05, 0xBF82_FFD7] }, // CS_Sharpen
+    Code { len: 512, fnv: 0xf85a8f086b5db826, every_host: true, from: 0xdc, to: 0x128, words: &[0xBF8C_3F70, 0xD54B_0010, 0x8421_ED02, 0x0820_1710, 0x0820_0B10, 0x0820_1D10, 0xD551_0011, 0x0416_1708, 0xD551_0011, 0x040A_1D11, 0xD554_0012, 0x0416_1708, 0xD554_0012, 0x040A_1D12, 0xD54B_0010, 0x040A_210F, 0xD557_0002, 0x044A_2310, 0xBF82_000B] }, // PS_Sharpen
+    Code { len: 512, fnv: 0xf85a8f086b5db826, every_host: true, from: 0x154, to: 0x1e0, words: &[0xD54B_0010, 0x841D_ED01, 0x0820_1510, 0x0820_0910, 0x0820_1B10, 0xD551_0011, 0x0412_1507, 0xD551_0011, 0x0406_1B11, 0xD554_0012, 0x0412_1507, 0xD554_0012, 0x0406_1B12, 0xD54B_0010, 0x0406_210F, 0xD557_0001, 0x044A_2310, 0xD54B_0010, 0x8419_ED00, 0x0820_1310, 0x0820_0710, 0x0820_1910, 0xD551_0011, 0x040E_1306, 0xD551_0011, 0x0402_1911, 0xD554_0012, 0x040E_1306, 0xD554_0012, 0x0402_1912, 0xD54B_0010, 0x0402_210F, 0xD557_0000, 0x044A_2310, 0xBF82_FFD2] }, // PS_Sharpen
 ]
 }

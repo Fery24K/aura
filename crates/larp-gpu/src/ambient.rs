@@ -519,10 +519,16 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// and one close to the eye is much of its own surroundings: it glowed orange in tunnels.
 /// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and under
 /// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
+/// AURA: under a roof a fifth of the street's light ([`COVERED`]): a garage, a lane under a
+/// building or a bridge by day takes the street's light through its openings, and with the floor
+/// alone (and the haze held, larp-shader's `by_hash`) it was black. It is the street's, so none by
+/// night; and the sun's own light and shadows are not this.
 fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
     let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
-    (sky * out * out, floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
+    (sky * (COVERED + (1.0 - COVERED) * out * out), floor * (1.0 - 0.5 * out), out * out, 0.5 + 0.5 * out, out)
 }
+
+const COVERED: f32 = 0.2;
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
 /// Under an open sky the light of the sky alone is about what sunlit ground sends back.
@@ -1907,8 +1913,10 @@ mod tests {
     fn rooms_get_the_floor_and_streets_the_sky() {
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
-        // No sky's light in a room: a roof keeps it out.
-        assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.0, 0.5, 0.0));
+        // Under a roof a fifth of the street's light, through its openings.
+        let (sky_share, rest) = { let p = by_place(Some(0.0), 0.03, 0.8, 4.0, true); (p.0, (p.1, p.2, p.3, p.4)) };
+        assert!((sky_share - 0.16).abs() < 1e-6);
+        assert_eq!(rest, (0.03, 0.0, 0.5, 0.0));
         assert_eq!(by_place(Some(1.0), 0.03, 0.8, 4.0, true), (0.8, 0.015, 1.0, 1.0, 1.0));
         assert_eq!((env_sky(None), env_sky(Some("0.5")), env_sky(Some("nan")), env_sky(Some("9"))), (0.8, 0.5, 0.8, 2.0));
         assert_eq!((env_floor(None), env_floor(Some("0")), env_floor(Some("nan"))), (0.03, 0.0, 0.03));
