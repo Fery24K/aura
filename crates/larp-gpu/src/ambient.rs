@@ -481,16 +481,20 @@ struct Look {
     /// The darkest a crease gets.
     crease: f32,
     /// Under a roof, the most of the street's light as a multiple of the room's own (0: no bound), but
-    /// never under half of what it would be ([`ROOM_LEAST`]).
+    /// not held under [`ROOM_LEAST`].
     by_room: f32,
 }
 
 /// As in [`SOURCE`], for the log.
-const ROOM_LEAST: f32 = 0.5;
+const ROOM_LEAST: f32 = 0.15;
 
-/// v11's, one between, and one nearer the console's picture (dark parts ten times under the lit
+/// v16's: v11's, with the street's light under a roof held to the room's own. By day a fifth of it was
+/// ten times all that a shop's lamps and windows gave (1.05 over 0.11, 2026-12-19): it has no
+/// direction, so it filled every shadow and the sun's patches on the floor were gone in it.
+/// Then v11's, one between, and one nearer the console's picture (dark parts ten times under the lit
 /// ones in a street at night, not five).
-const LOOKS: [(&str, Look); 3] = [
+const LOOKS: [(&str, Look); 4] = [
+    ("v16", Look { street: 1.0, covered: 0.2, crease: 0.4, by_room: 2.0 }),
     ("v11", Look { street: 1.0, covered: 0.2, crease: 0.4, by_room: 0.0 }),
     ("middle", Look { street: 0.8, covered: 0.15, crease: 0.3, by_room: 0.0 }),
     ("contrast", Look { street: 0.6, covered: 0.1, crease: 0.2, by_room: 1.0 }),
@@ -500,7 +504,7 @@ const LOOKS: [(&str, Look); 3] = [
 static LOOK: AtomicU32 = AtomicU32::new(0);
 static LOOK_PARTS: [AtomicU32; 3] = [const { AtomicU32::new(f32::NAN.to_bits()) }; 3];
 
-/// The menu's choice of a look, by its place in [`LOOKS`] (`None`: v11's).
+/// The menu's choice of a look, by its place in [`LOOKS`] (`None`: v16's).
 pub fn ask_look(choice: Option<u32>) {
     let choice = choice.filter(|c| (*c as usize) < LOOKS.len()).unwrap_or(0);
     if LOOK.swap(choice, AtomicOrdering::Relaxed) != choice {
@@ -1086,9 +1090,10 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #ifndef EDGE
 #define EDGE 0.0
 #endif
-// AURA: never under this of it ([`ROOM_LEAST`]): the room's own light has this light in it, and
-// bounded by itself alone it went down with each pass to none.
-#define ROOM_LEAST 0.5
+// AURA: not held under this ([`ROOM_LEAST`]): the room's own light has this light in it, and bounded by
+// itself alone it went down with each pass to none. In the picture's own unit, where 0.18 is a middle
+// grey, so that a ramp or the middle of a bridge is dim and not black.
+#define ROOM_LEAST 0.15
 // AURA: no number, or past all of them. By its bits: the compiler may take `isnan` for false.
 bool bad(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u); }
 // AURA: the least light where there is none other. The image `raise` writes to is the title's, whose
@@ -1729,7 +1734,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, hold_by) * level * open;
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     float3 street = cells[OUTDOORS].rgb * sky_share;
-    if (by_room > 0.0) street *= clamp(by_room * dot(cells[CELLS].rgb, LUMA) / max(dot(street, LUMA), 1e-9), ROOM_LEAST, 1.0);
+    if (by_room > 0.0) street *= min(1.0, max(by_room * dot(cells[CELLS].rgb, LUMA), ROOM_LEAST) / max(dot(street, LUMA), 1e-9));
     found = max(found, max(street, least_here) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
@@ -2797,7 +2802,7 @@ pub(crate) mod exposure {
             let look = look();
             let (street_share, ..) = by_place(outdoors, floor(), sky(), 1.0, true, look);
             let bound = match by_room(look.by_room, outdoors) {
-                of if of > 0.0 => (of * level / (street_now * street_share).max(1e-9)).clamp(ROOM_LEAST, 1.0),
+                of if of > 0.0 => ((of * level).max(ROOM_LEAST) / (street_now * street_share).max(1e-9)).min(1.0),
                 _ => 1.0,
             };
             tracing::info!(
@@ -3744,6 +3749,31 @@ mod on_a_card {
         assert!(texels[0] == texels[1] && green(texels[0]) > 0.2, "{texels:?}");
     }
 
+    /// By day, in a shop: the street's light under its roof is held to the room's own, where a fifth of it
+    /// was ten times that and filled every shadow. A dark ramp keeps enough to be seen, and by night, when
+    /// the street has little, all is as it was.
+    #[test]
+    fn the_streets_light_does_not_flood_a_room() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.outdoors = Some(0.0);
+        let mut lit = |room: f32, street: f32, by_room: f32| {
+            rig.poison(CELLS, [0.0; 4]);
+            rig.show(|_, _| [room; 3]);
+            for _ in 0..40 {
+                rig.frame(Estimator::Stabilized, TUNE, 1.0 / 16.0);
+            }
+            rig.poison(HELD - 1, [street, street, street, 1.0]);
+            let set = [(SKY_SHARE, 0.2), (LOWEST, 0.008), (LOOK_AT + 1, by_room)];
+            green(rig.raise_at(&set, [1.0; 2], [1.0; 2]).0[0])
+        };
+        let of = LOOKS[0].1.by_room;
+        let (was, now) = (lit(0.1, 8.0, 0.0), lit(0.1, 8.0, of));
+        let (ramp, night_was, night) = (lit(0.0, 8.0, of), lit(0.02, 0.38, 0.0), lit(0.02, 0.38, of));
+        println!("shop {was:.3} -> {now:.3}, ramp {ramp:.3}, night {night_was:.3} -> {night:.3}");
+        assert!((was - 1.6).abs() < 0.05 && (now - 0.2).abs() < 0.03 && (ramp - ROOM_LEAST).abs() < 0.01);
+        assert_eq!(night_was, night);
+    }
+
     /// A day comes to rest at the light it did.
     #[test]
     fn a_day_is_as_bright_as_before() {
@@ -4169,11 +4199,14 @@ mod tests {
     #[test]
     fn the_shades_looks() {
         // v11's is what v11 had, and gives what it gave.
-        let v11 = LOOKS[0].1;
+        let v11 = LOOKS[1].1;
         assert_eq!(v11, Look { street: 1.0, covered: 0.2, crease: 0.4, by_room: 0.0 });
         assert_eq!(by_place(Some(0.5), 0.03, 1.0, 4.0, true, v11).0, 0.2 + 0.8 * 0.25);
+        // v16's is v11's but under a roof, and is what there is unless another is asked for.
+        assert_eq!(LOOKS[0], ("v16", Look { by_room: 2.0, ..v11 }));
+        assert_eq!((by_room(2.0, Some(0.0)), by_room(2.0, Some(0.5))), (2.0, 4.0));
         // Each after it gives the shade less, everywhere.
-        for pair in LOOKS.windows(2) {
+        for pair in LOOKS[1..].windows(2) {
             for out in [0.0, 0.3, 1.0] {
                 let share = |l: Look| by_place(Some(out), 0.03, 1.0, 4.0, true, l).0;
                 assert!(share(pair[1].1) < share(pair[0].1) && pair[1].1.crease < pair[0].1.crease);

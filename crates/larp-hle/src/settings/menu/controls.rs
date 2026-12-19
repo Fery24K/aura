@@ -241,36 +241,32 @@ pub(super) fn count(id: Id) -> usize {
     }
 }
 
-pub(super) fn control(id: Id, shown: Option<usize>, listening: bool) -> Control {
+/// The row's value, and what a press does to it.
+pub(super) fn control(id: Id, shown: Option<usize>, listening: bool) -> (String, Control) {
     match entry(id).2 {
         Field::Slider { steps, decimals, get, .. } => {
-            // Hotkeys and file edits can land between steps. Snap just the handle until the player edits it.
+            // Hotkeys and file edits can land between steps.
             let value = shown.and_then(|i| steps.get(i).copied()).unwrap_or_else(get);
-            let i = nearest(steps, value);
-            let fraction = i as f32 / (steps.len() - 1) as f32;
-            let value = if value == steps[i] {
+            let value = if steps.contains(&value) {
                 format!("{value:.decimals$}")
             } else {
                 format!("{value:.6}").trim_end_matches('0').trim_end_matches('.').to_owned()
             };
-            Control::Slider { value, fraction }
+            (value, Control::Step)
         }
-        Field::Switch { get, .. } => Control::Switch(shown.map_or_else(get, |i| i != 0)),
+        Field::Switch { get, .. } => (on_off(shown.map_or_else(get, |i| i != 0)).to_owned(), Control::Step),
         Field::Stepper { names, get, .. } => {
-            let index = shown.unwrap_or_else(get).min(names.len() - 1);
-            Control::Stepper { value: names[index].to_owned(), index, count: names.len() }
+            (names[shown.unwrap_or_else(get).min(names.len() - 1)].to_owned(), Control::Step)
         }
-        Field::Key(meta) => {
-            let text = if listening {
-                "Press a key".to_owned()
-            } else {
-                meta.map_or_else(String::new, |m| mnk::format_binding(m.key))
-            };
-            Control::Key { text, listening }
-        }
-        Field::Reset => Control::Button("Reset".to_owned()),
-        Field::Share(text) => Control::Button(text.to_owned()),
+        Field::Key(_) if listening => ("Press a key".to_owned(), Control::Listening),
+        Field::Key(meta) => (meta.map_or_else(String::new, |m| mnk::format_binding(m.key)), Control::Press),
+        Field::Reset => ("Press Enter".to_owned(), Control::Press),
+        Field::Share(text) => (text.to_owned(), Control::Press),
     }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 fn default_key(meta: &mnk::ControlMeta) -> &'static str {
@@ -280,7 +276,7 @@ fn default_key(meta: &mnk::ControlMeta) -> &'static str {
 pub(super) fn default_text(id: Id) -> String {
     match entry(id).2 {
         Field::Slider { default, decimals, .. } => format!("{default:.decimals$}"),
-        Field::Switch { default, .. } => if default { "On" } else { "Off" }.to_owned(),
+        Field::Switch { default, .. } => on_off(default).to_owned(),
         Field::Stepper { default, names, .. } => names[default].to_owned(),
         Field::Key(Some(meta)) => default_key(meta).to_owned(),
         Field::Key(None) | Field::Reset | Field::Share(_) => String::new(),
@@ -431,8 +427,8 @@ mod tests {
             }
             let i = mnk::CONTROLS.iter().position(|m| m.key == "A").unwrap();
             bind(i, Some(6)).unwrap();
-            assert_eq!(control(Id::Bind(i), None, false), Control::Key { text: "Mouse5".into(), listening: false });
-            assert_eq!(control(Id::Bind(i), None, true), Control::Key { text: "Press a key".into(), listening: true });
+            assert_eq!(control(Id::Bind(i), None, false), ("Mouse5".to_owned(), Control::Press));
+            assert_eq!(control(Id::Bind(i), None, true), ("Press a key".to_owned(), Control::Listening));
             assert!(!is_default(Id::Bind(i)));
             let confirm = || mnk::bound_keys().into_iter()
                 .find(|(button, _)| *button == larp_core::pad::PadControl::A)
@@ -480,8 +476,7 @@ mod tests {
             assert_eq!(AIM_SENS_STEPS[index(Id::AimSensitivity)], 0.0015);
             assert_eq!(STICK_SENS_STEPS[index(Id::StickSensitivity)], 0.220);
             assert!(!is_default(Id::AimSensitivity));
-            let Control::Slider { value, .. } = control(Id::AimSensitivity, None, false) else { panic!() };
-            assert_eq!(value, "0.00153");
+            assert_eq!(control(Id::AimSensitivity, None, false).0, "0.00153");
             assert_eq!(fs::read_to_string(path).unwrap(), ini);
 
             let blocker = path.with_extension("ini.new");

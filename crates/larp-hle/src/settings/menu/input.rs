@@ -63,8 +63,8 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     s.menu.held = !0;
     s.menu.repeat = None;
     pointer::cancel();
-    let mut dirty = mouse::poll(s, None, now) | act(s, Action::Release, now);
-    dirty |= std::mem::take(&mut s.menu.armed);
+    let mut dirty = s.menu.pending.is_some() | std::mem::take(&mut s.menu.armed);
+    change::flush(s);
     if s.menu.rebind.take().is_some() {
         mnk::set_capturing_rebind(false);
         s.menu.report(Ok(()), "Rebind cancelled.");
@@ -144,14 +144,11 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     }
     let mut dirty = first_person;
     let keys = repeat(&mut s.menu, held, pressed, now);
-    if let Some(action) = navigation(&s.menu, keys)
-        && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
-    {
-        dirty |= s.menu.hover.take().is_some();
+    if let Some(action) = navigation(&s.menu, keys) {
         s.menu.reveal = matches!(action, Action::Select(_) | Action::Step(_) | Action::Press | Action::Reset);
         dirty |= act(s, action, now);
         if !dirty && s.menu.reveal {
-            dirty = s.menu.shown.as_ref().is_some_and(|v| v.scroll != v.scroll_to(v.selected));
+            dirty = s.menu.shown.as_ref().is_some_and(|v| v.top != v.top_for(v.selected));
             s.menu.reveal = dirty;
         }
     } else {
@@ -198,7 +195,7 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         let at = menu.shown.as_ref()?.selected;
         let count = rows.len();
         let step = if keys & UP != 0 { count.saturating_sub(1) } else { 1 };
-        return (1..=count).find_map(|i| rows[(at + i * step) % count]).map(Action::Select);
+        return rows.get((at + step) % count.max(1)).copied().map(Action::Select);
     }
     if keys & (LEFT | RIGHT) != 0 {
         return Some(Action::Step(if keys & LEFT != 0 { -1 } else { 1 }));
@@ -245,8 +242,6 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     let menu = &mut s.menu;
     menu.open = false;
     menu.armed = false;
-    menu.drag = None;
-    menu.hover = None;
     menu.shown = None;
     menu.sampled = None;
     menu.rebind = None;

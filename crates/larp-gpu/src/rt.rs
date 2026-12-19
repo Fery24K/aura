@@ -4811,6 +4811,7 @@ fn proxy_send(dest: u64, inputs: u64) {
             indices: d.indices,
             swap: d.swap,
             transform,
+            opaque: d.desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 != 0,
         });
     }
     if !geos.is_empty() {

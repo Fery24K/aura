@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -1514,22 +1514,12 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-// Set once, before title code starts, only for builds with a verified loading
-// barrier. An unknown build or a failed hook retains the original menu hold.
-static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-pub fn render_phase_wait_installed() {
-    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
-}
-
-fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
-    startup && !phase_wait_installed
-}
-
-/// All keyboard, controller and mouse paths consult the same gate. Background
-/// compilation still uses its full startup worker pool until the queue drains.
+/// All keyboard, controller and mouse paths consult the same gate: the player does not go past the
+/// title's menu until the startup's pipelines are made (F10 and F9 work). AURA: also where the title
+/// waits at its render phases, which 0.8.0 let the player reach with the queue still full.
+/// Let go where the queue stands still for long (`make::stuck`), not to lock anyone out.
 pub fn holding_input() -> bool {
-    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
+    make::startup_active() && !make::stuck()
 }
 
 pub(crate) fn startup_active() -> bool {
@@ -1540,15 +1530,6 @@ pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
 pub use make::with_render_phase_preloads;
-
-#[test]
-fn only_a_working_render_phase_barrier_allows_input_during_startup() {
-    assert!(gate_menu_input(true, false));
-    assert!(!gate_menu_input(true, true));
-    for installed in [false, true] {
-        assert!(!gate_menu_input(false, installed));
-    }
-}
 
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).

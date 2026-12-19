@@ -4,7 +4,7 @@ use crate::settings::{QUEUED, file, state};
 use change::change;
 use input::{poll, poll_with_pad_ids};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{Point, settings::{Control, Row}};
+use larp_overlay::{Point, settings::Control};
 use pointer::Pointer;
 
 // Run tests that touch the camera, GPU settings or live controls in a fresh
@@ -255,7 +255,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
 
     for (capturing, click) in [(false, false), (true, false), (true, true)] {
         let mut s = open_menu();
-        select(&mut s, Tab::KeyBindings, Item::Control(Id::Bind(0)));
+        select(&mut s, Tab::Controls, Item::Control(Id::Bind(0)));
         assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
         assert!(s.menu.rebind.as_ref().unwrap().wait_release);
         if capturing {
@@ -520,7 +520,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     s.path = std::env::temp_dir().join(format!("larp-pad-menu-{}.ini", std::process::id()));
     std::fs::write(&s.path, "[picture]\n; keep\n").unwrap();
     let key = "right_stick_curve";
-    select(&mut s, Tab::Controls, Item::Option(key));
+    select(&mut s, Tab::Picture, Item::Option(key));
     press(&mut s, RIGHT);
     press(&mut s, DOWN);
     let opt = option(&s, key).unwrap();
@@ -533,10 +533,9 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     assert!(s.menu.status.as_ref().unwrap().problem && s.menu.pending.is_none());
     select(&mut s, Tab::Controls, Item::Control(Id::PromptStyle));
     let v = s.menu.shown.as_ref().unwrap();
-    let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-    assert_eq!(row.control, Control::Fixed("PlayStation".into()));
-    assert_eq!(row.tag, Some("Environment".into()));
-    assert!(!v.info.reset && v.info.about.contains("LARP_PROMPTS"));
+    let row = &v.rows[v.selected];
+    assert_eq!((row.value.as_str(), row.control, row.when.text.as_str()), ("PlayStation", Control::Fixed, "environment"));
+    assert!(v.about.contains("LARP_PROMPTS"));
     for action in [Action::Step(-1), Action::Reset] {
         assert!(!act(&mut s, action, Instant::now()));
     }
@@ -552,7 +551,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
 }
 
 #[test]
-fn tabs_wrap_and_remember_the_selection_and_scroll() {
+fn pages_wrap_and_remember_the_selection_and_the_first_row() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
     s.menu.shown = Some(view::build(&mut s));
@@ -562,41 +561,14 @@ fn tabs_wrap_and_remember_the_selection_and_scroll() {
         press(&mut s, UP);
         let view = s.menu.shown.as_ref().unwrap();
         assert_eq!(view.selected, s.menu.items.len() - 1);
-        positions.push((s.menu.selected(), view.scroll));
+        positions.push((s.menu.selected(), view.top));
         press(&mut s, NEXT_PAGE);
     }
     assert_eq!(s.menu.page, 0);
-    assert!(positions.iter().any(|p| p.1 > 0.0));
+    assert!(positions.iter().all(|p| p.1 > 0));
     for pos in positions.into_iter().rev() {
         press(&mut s, PREV_PAGE);
-        assert_eq!((s.menu.selected(), s.menu.shown.as_ref().unwrap().scroll), pos);
-    }
-}
-
-#[test]
-fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
-    let mut s = menu_with_options();
-    let hdr = Item::Option("hdr");
-    select(&mut s, Tab::Display, hdr);
-    assert!(s.menu.items.contains(&Some(Item::Option("gamma"))));
-    press(&mut s, CONFIRM);
-    assert_eq!(s.menu.selected(), Some(hdr));
-    assert_eq!(s.menu.shown_index(hdr), Some(1));
-    assert_eq!(change::effective(&s, option(&s, "hdr").unwrap()), Some(1.0));
-    assert!(!s.menu.items.contains(&Some(Item::Option("gamma"))));
-    assert!(s.menu.items.contains(&Some(Item::Option("hdr_peak_brightness"))));
-    assert_eq!(option(&s, "hdr").unwrap().wanted, None);
-    s.menu.pending = None;
-    s.opts.iter_mut().find(|o| o.def.key == "hdr").unwrap().env = Some(("on".into(), 1.0));
-    let v = view::build(&mut s);
-    let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-    assert_eq!(row.tag, Some("Environment".into()));
-    assert_eq!(row.control, Control::Fixed("On".into()));
-    assert!(!v.info.reset && v.info.about.contains("LARP_HDR"));
-    for key in [CONFIRM, LEFT, RESET] {
-        press(&mut s, key);
-        assert!(s.menu.pending.is_none());
-        assert_eq!(option(&s, "hdr").unwrap().wanted, None);
+        assert_eq!((s.menu.selected(), s.menu.shown.as_ref().unwrap().top), pos);
     }
 }
 
@@ -606,8 +578,8 @@ fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     let key = "reflection_quality";
     s.path = std::env::temp_dir().join(format!("larp-step-{}.ini", std::process::id()));
     s.opts.iter_mut().find(|o| o.def.key == key).unwrap().title = Some(0.0);
-    select(&mut s, Tab::Advanced, Item::Option(key));
-    assert!(s.menu.shown.as_ref().unwrap().status.as_ref().unwrap().problem);
+    select(&mut s, Tab::Untested, Item::Option(key));
+    assert!(s.menu.shown.as_ref().unwrap().status.problem);
     let start = Instant::now();
     let held = |s: &mut State, ms| input::poll_at(s, RIGHT, true, &[], start + Duration::from_millis(ms));
     assert!(held(&mut s, 0));
@@ -640,149 +612,26 @@ fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
 }
 
 #[test]
-fn mouse_uses_the_displayed_rows_and_drags_outside_until_release_or_focus_loss() {
-    if !isolated(&[]) { return }
-    use crate::settings::first_person_fov;
-    let mut s = menu_with_options();
-    let path = std::env::temp_dir().join(format!("larp-menu-drag-{}.ini", std::process::id()));
-    let text = "[picture]\nfirst_person = on\n; keep\nfirst_person_fov = 91\n";
-    std::fs::write(&path, text).unwrap();
-    s.path = path.clone();
-    s.file = file::File::parse(text);
-    s.opts = crate::settings::options(&path, &s.file);
-    for o in &mut s.opts {
-        o.env = None;
-    }
-    let item = Item::Option("first_person_fov");
-    select(&mut s, Tab::Display, item);
-    // Put just the two controls in a fake view. Discover their actual hit
-    // boxes from the layout, without copying its row heights or track bounds.
-    let mut v = s.menu.shown.take().unwrap();
-    let switch = Item::Option("first_person");
-    let i = s.menu.items.iter().position(|&i| i == Some(switch)).unwrap();
-    v.rows = vec![v.rows[i].clone(), v.rows[v.selected].clone()];
-    v.scroll = 0.0;
-    v.selected = 1;
-    s.menu.items = vec![Some(switch), Some(item)];
-    let find = |x, target: fn(Target) -> bool| (0..640).map(|y| Point::new(x, y as f32))
-        .find(|&p| v.target(p).is_some_and(target)).unwrap();
-    let above = find(80.0, |t| t == Target::Row(0));
-    let slider = find(560.0, |t| matches!(t, Target::Slider(1, _)));
-    s.menu.shown = Some(v);
-    let now = Instant::now();
-    assert!(!mouse::handle(&mut s, Pointer::default(), above, now));
-    assert_eq!(s.menu.selected(), Some(item));
-    let moved = Pointer { moved: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, moved, above, now));
-    assert_eq!(s.menu.selected(), Some(switch));
-    let down = Pointer { down: true, pressed: true, ..moved };
-    assert!(mouse::handle(&mut s, down, slider, now));
-    assert_eq!(s.menu.selected(), Some(item));
-    assert!(mouse::handle(&mut s, Pointer { down: true, ..moved }, Point::new(2000.0, -10.0), now));
-    assert_eq!(first_person_fov(), Some(120.0));
-    assert_eq!(s.file.text(), text);
-    assert!(mouse::handle(&mut s, Pointer { released: true, ..moved }, Point::new(2000.0, -10.0), now));
-    assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "120"));
-
-    // Saving through a file as its own parent fails. Roll back the preview.
-    s.path = path.join("settings.ini");
-    assert!(mouse::handle(&mut s, down, slider, now));
-    assert_ne!(first_person_fov(), Some(120.0));
-    assert!(mouse::poll(&mut s, None, now));
-    assert!(s.menu.drag.is_none() && s.menu.status.as_ref().unwrap().problem);
-    assert_eq!(first_person_fov(), Some(120.0));
-    s.path = path.clone();
-    assert!(act(&mut s, Action::Reset, now));
-    assert_eq!(first_person_fov(), None);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "default"));
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn settings_mouse_clicks_the_displayed_switch_and_scrolls_both_ways() {
-    if !isolated(&[]) { return }
-    let mut s = menu_with_options();
-    s.path = std::env::temp_dir().join(format!("larp-menu-click-{}.ini", std::process::id()));
-    std::fs::write(&s.path, "").unwrap();
-    let switch = Item::Option("first_person");
-    select(&mut s, Tab::Display, switch);
-    let view = s.menu.shown.as_ref().unwrap();
-    let row = view.selected;
-    let y = (0..larp_overlay::settings::SIZE.height as i32).step_by(4)
-        .find(|&y| view.target(Point::new(80.0, y as f32)) == Some(Target::Row(row))).unwrap();
-    let at = (0..larp_overlay::settings::SIZE.width as i32).step_by(8)
-        .map(|x| Point::new(x as f32, y as f32 + 18.0))
-        .find(|&p| view.target(p) == Some(Target::Switch(row))).unwrap();
-    let now = Instant::now();
-    let hover = Pointer { moved: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, hover, at, now));
-    assert_eq!(s.menu.hover, Some(Target::Switch(row)));
-    let click = Pointer { pressed: true, released: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, click, at, now));
-    change::flush(&mut s);
-    assert!(std::fs::read_to_string(&s.path).unwrap().contains("first_person = on"));
-    let mut view = view::build(&mut s);
-    view.scroll = 0.0;
-    let step = view.scroll_most().min(100.0);
-    assert!(step > 0.0);
-    s.menu.shown = Some(view);
-    let scroll = |wheel| Pointer { wheel, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, scroll(1), at, now));
-    assert_eq!(s.menu.positions[s.menu.page].scroll, step);
-    assert_eq!(s.menu.hover, None);
-    s.menu.shown.as_mut().unwrap().scroll = step;
-    assert!(mouse::handle(&mut s, scroll(-1), at, now));
-    assert_eq!(s.menu.positions[s.menu.page].scroll, 0.0);
-    std::fs::remove_file(s.path).unwrap();
-}
-
-#[test]
-fn a_setting_that_only_appeared_is_not_edited_when_the_change_before_it_is_not_saved() {
-    if !isolated(&[]) { return }
-    use crate::settings::first_person_fov;
-    let mut s = menu_with_options();
-    let parent = std::env::temp_dir().join(format!("larp-menu-unsaved-{}", std::process::id()));
-    std::fs::write(&parent, "").unwrap();
-    s.path = parent.join("settings.ini"); // A file as its parent: no save succeeds.
-    let (switch, fov) = (Item::Option("first_person"), Item::Option("first_person_fov"));
-    select(&mut s, Tab::Display, switch);
-    press(&mut s, CONFIRM);
-    let i = s.menu.items.iter().position(|&i| i == Some(fov)).unwrap();
-    let view = s.menu.shown.as_ref().unwrap();
-    let at = (0..640).map(|y| Point::new(560.0, y as f32))
-        .find(|&p| matches!(view.target(p), Some(Target::Slider(row, _)) if row == i)).unwrap();
-    let click = Pointer { down: true, pressed: true, moved: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, click, at, Instant::now()));
-    assert_eq!(s.menu.selected(), Some(switch));
-    assert!(s.menu.status.as_ref().unwrap().problem);
-    assert!(s.menu.pending.is_none() && s.menu.drag.is_none());
-    assert_eq!(first_person_fov(), None);
-    std::fs::remove_file(parent).unwrap();
-}
-
-#[test]
 fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
     s.menu.armed = true;
-    select(&mut s, Tab::KeyBindings, Item::Control(Id::ResetDefaults));
+    select(&mut s, Tab::Controls, Item::Control(Id::ResetDefaults));
     let prompt = |s: &State| {
         let view = s.menu.shown.as_ref().unwrap();
-        let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
-        row.control.clone()
+        view.rows[view.selected].value.clone()
     };
-    assert_eq!(prompt(&s), Control::Button("Press again to reset".into()));
+    assert_eq!(prompt(&s), "Press again to reset");
     input::suspend_at(&mut s, Instant::now());
     assert!(s.menu.open && !s.menu.armed);
-    assert_eq!(prompt(&s), Control::Button("Reset".into()));
+    assert_eq!(prompt(&s), "Press Enter");
 }
 
 #[test]
 fn losing_focus_ends_a_rebind_and_ignores_what_is_still_held_on_return() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
-    select(&mut s, Tab::KeyBindings, Item::Control(Id::Bind(0)));
+    select(&mut s, Tab::Controls, Item::Control(Id::Bind(0)));
     s.menu.rebind = Some(Rebind::default());
     input::suspend_at(&mut s, Instant::now());
     assert!(s.menu.open && s.menu.rebind.is_none());
@@ -829,23 +678,23 @@ fn panel_edits_preview_before_save_round_trip_and_reset() {
     let text = "[picture]\n; keep\npanel_position = default\nmenu_scale = default\noverlay_opacity = default\n";
     std::fs::write(&s.path, text).unwrap();
     let state = || (overlay::panel_position(), overlay::menu_scale(), overlay::overlay_opacity());
-    let defaults = (TopLeft, 100, 80);
+    let defaults = (TopLeft, 100, 100);
     assert_eq!(state(), defaults);
     let now = Instant::now();
-    for (key, action, saved, expected) in [
-        ("panel_position", Action::Step(1), "top-right", (TopRight, 100, 80)),
-        ("panel_position", Action::Fraction(1.0), "bottom-right", (BottomRight, 100, 80)),
-        ("menu_scale", Action::Fraction(0.125), "80%", (TopLeft, 80, 80)),
-        ("menu_scale", Action::Fraction(1.0), "115%", (TopLeft, 115, 80)),
-        ("overlay_opacity", Action::Fraction(0.0), "40%", (TopLeft, 100, 40)),
-        ("overlay_opacity", Action::Step(1), "85%", (TopLeft, 100, 85)),
+    for (key, step, saved, expected) in [
+        ("panel_position", 1, "top-right", (TopRight, 100, 100)),
+        ("panel_position", 3, "bottom-right", (BottomRight, 100, 100)),
+        ("menu_scale", -4, "80%", (TopLeft, 80, 100)),
+        ("menu_scale", 9, "115%", (TopLeft, 115, 100)),
+        ("overlay_opacity", -99, "40%", (TopLeft, 100, 40)),
+        ("overlay_opacity", -1, "95%", (TopLeft, 100, 95)),
     ] {
         assert!(file::default_text().contains(&format!("{key} = default\n")));
-        select(&mut s, Tab::Display, Item::Option(key));
-        assert!(act(&mut s, action, now));
+        select(&mut s, Tab::Picture, Item::Option(key));
+        assert!(act(&mut s, Action::Step(step), now));
         assert_eq!(state(), expected);
         assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
-        assert!(act(&mut s, Action::Release, now));
+        assert!(change::flush(&mut s));
         let changed = std::fs::read_to_string(&s.path).unwrap();
         assert_eq!(changed, text.replace(&format!("{key} = default"), &format!("{key} = {saved}")));
         let opts = crate::settings::options(&s.path, &file::File::parse(&changed));
@@ -858,66 +707,11 @@ fn panel_edits_preview_before_save_round_trip_and_reset() {
     }
     let path = s.path.clone();
     s.path = path.join("settings.ini");
-    assert!(act(&mut s, Action::Fraction(0.0), now));
+    assert!(act(&mut s, Action::Step(-99), now));
     assert_eq!(overlay::overlay_opacity(), 40);
     assert!(!change::flush(&mut s));
     assert_eq!(state(), defaults);
     std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
-    if !isolated(&[
-        ("LARP_PANEL_POSITION", "BOTTOM-LEFT"), ("LARP_MENU_SCALE", "0.85"), ("LARP_OVERLAY_OPACITY", "55%"),
-    ]) { return }
-    let mut s = open_menu();
-    let text = "[picture]\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
-    s.file = file::File::parse(text);
-    s.opts = crate::settings::options(&s.path, &s.file);
-    for (key, label) in [("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
-        let opt = option(&s, key).unwrap();
-        crate::settings::ours(opt.def, opt.written());
-        select(&mut s, Tab::Display, Item::Option(key));
-        let v = s.menu.shown.as_ref().unwrap();
-        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-        assert_eq!(row.control, Control::Fixed(label.into()));
-        assert!(!act(&mut s, Action::Reset, Instant::now()));
-        assert!(!act(&mut s, Action::Step(1), Instant::now()));
-    }
-    assert_eq!(overlay::panel_position(), overlay::PanelPosition::BottomLeft);
-    assert_eq!(overlay::menu_scale(), 85);
-    assert_eq!(overlay::overlay_opacity(), 55);
-    assert_eq!(s.file.text(), text);
-}
-
-#[test]
-fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
-    if !isolated(&[]) { return }
-    let mut s = menu_with_options();
-    s.path = std::env::temp_dir().join(format!("larp-resize-menu-{}.ini", std::process::id()));
-    let text = "[picture]\nmenu_scale = default\n";
-    std::fs::write(&s.path, text).unwrap();
-    let item = Item::Option("menu_scale");
-    select(&mut s, Tab::Display, item);
-    let v = s.menu.shown.as_ref().unwrap();
-    let at = (0..640).map(|y| Point::new(560.0, y as f32))
-        .find(|&p| matches!(v.target(p), Some(Target::Slider(i, _)) if i == v.selected)).unwrap();
-    let now = Instant::now();
-    let down = Pointer { down: true, moved: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, Pointer { pressed: true, ..down }, at, now));
-    for (x, size) in [(0.0, 75), (2000.0, 115), (0.0, 75)] {
-        s.menu.shown = Some(view::build(&mut s));
-        mouse::handle(&mut s, down, Point::new(x, -20.0), now);
-        assert_eq!(s.menu.selected(), Some(item));
-        assert!(s.menu.drag.is_some());
-        assert_eq!(overlay::menu_scale(), size);
-        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
-    }
-    let up = Pointer { released: true, ..Pointer::default() };
-    assert!(mouse::handle(&mut s, up, Point::new(0.0, -20.0), now));
-    assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
-    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text.replace("default", "75%"));
-    std::fs::remove_file(s.path).unwrap();
 }
 
 /// The reported RTX 3070 session: frame generation off at launch, DLSS not
@@ -931,110 +725,220 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     std::fs::write(&s.path, "[picture]\nframe_generation = default\nframe_generator = default\n").unwrap();
     let two = Cap { most: 2, known: true };
     s.menu.frame_gen = Live {
-        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup)],
+        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup), Err(Blocked::NoUpscaler)],
         auto: Some(larp_gpu::dlssfg::Backend::Fsr),
         upscaling: true,
         ..Live::default()
     };
     let now = Instant::now();
     let (rate, kind) = (Item::Option("frame_generation"), Item::Option("frame_generator"));
+    // The row's value, when, whether that warns, what the panel says of it, and the status.
     let shown = |s: &State| {
         let v = s.menu.shown.as_ref().unwrap();
-        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-        let value = match &row.control {
-            Control::Stepper { value, .. } => value.clone(),
-            other => panic!("{other:?}"),
-        };
-        let fact = |name: &str| v.info.facts.iter().find(|(k, _)| k == name).unwrap().1.clone();
-        (value, row.tag.clone(), v.info.notice.clone(), fact("Applies"), fact("Ready now"), v.status.clone())
+        let row = &v.rows[v.selected];
+        (row.value.clone(), row.when.text.clone(), row.when.warn, v.effect.clone(), v.status.clone())
     };
 
-    select(&mut s, Tab::Graphics, rate);
-    let (value, tag, notice, applies, ready, _) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), ("Off", None, None, "Now", "FSR"));
+    select(&mut s, Tab::Picture, rate);
+    let (value, when, warn, effect, status) = shown(&s);
+    assert_eq!((value.as_str(), when.as_str(), warn, effect.warn), ("default (off)", "now", false, false));
+    assert!(status.text.contains("Ready: FSR") && !status.problem);
 
     // Auto works at once, through the generator that is there.
     assert!(act(&mut s, Action::Step(1), now));
-    assert!(act(&mut s, Action::Release, now));
-    select(&mut s, Tab::Graphics, kind);
-    let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str()), ("Auto (FSR)", None, None, "Now"));
+    assert!(change::flush(&mut s));
+    select(&mut s, Tab::Picture, kind);
+    let (value, when, _, effect, _) = shown(&s);
+    assert_eq!((value.as_str(), when.as_str(), effect.warn), ("Auto (FSR)", "now", false));
 
     // DLSS warns as soon as it shows, before and after it is saved.
-    assert!(act(&mut s, Action::Step(-1), now));
+    let pick = |s: &mut State, text: &str| {
+        select(s, Tab::Picture, kind);
+        assert!(act(s, Action::Reset, now));
+        while s.menu.shown_index(kind).map(|i| option(s, "frame_generator").unwrap().def.choices[i].text) != Some(text) {
+            let to = option(s, "frame_generator").unwrap().def.choices.iter().position(|c| c.text == text).unwrap();
+            let at = change::Steps::option(s, option(s, "frame_generator").unwrap()).at.unwrap();
+            if at == to {
+                // Where Auto stands already: a step aside first.
+                assert!(act(s, Action::Press, now));
+                continue;
+            }
+            assert!(act(s, Action::Step(to as i32 - at as i32), now));
+        }
+    };
+    pick(&mut s, "dlss");
     for saved in [false, true] {
         if saved {
-            assert!(act(&mut s, Action::Release, now));
+            assert!(change::flush(&mut s));
             let said = s.menu.status.take().unwrap();
-            assert!(said.text.contains("DLSS") && said.text.contains("Restart required"), "{}", said.text);
+            assert!(said.text.contains("dlss") && said.text.contains("Restart required"), "{}", said.text);
         }
-        for (item, name) in [(kind, "DLSS"), (rate, "2x")] {
+        for (item, name) in [(kind, "dlss"), (rate, "2x")] {
             if !saved && item == rate { continue }
-            select(&mut s, Tab::Graphics, item);
-            let (value, tag, notice, applies, _, status) = shown(&s);
-            assert_eq!(value, name);
-            let tag = tag.unwrap();
-            assert_eq!((tag.text.as_str(), tag.warn), ("Restart required", true));
-            assert_eq!(applies, "After a restart");
-            let notice = notice.unwrap();
-            assert!(notice.contains("Unlock frame generation") && notice.contains("pick FSR"), "{notice}");
-            assert!(status.unwrap().problem);
+            select(&mut s, Tab::Picture, item);
+            let (value, when, warn, effect, status) = shown(&s);
+            assert_eq!((value.as_str(), when.as_str(), warn), (name, "Restart required", true));
+            assert!(effect.warn && effect.text.contains("Unlock frame generation") && effect.text.contains("pick FSR"), "{effect:?}");
+            assert!(status.problem);
         }
     }
 
     // FSR brings it back at once. Above its rate, the row says what runs.
-    select(&mut s, Tab::Graphics, kind);
-    assert!(act(&mut s, Action::Step(1), now));
-    assert!(act(&mut s, Action::Release, now));
-    select(&mut s, Tab::Graphics, rate);
-    assert_eq!(shown(&s).1, None);
-    assert!(act(&mut s, Action::Fraction(1.0), now));
-    assert!(act(&mut s, Action::Release, now));
+    pick(&mut s, "fsr");
+    assert!(change::flush(&mut s));
+    select(&mut s, Tab::Picture, rate);
+    assert!(!shown(&s).2);
+    assert!(act(&mut s, Action::Step(9), now));
+    assert!(change::flush(&mut s));
     s.menu.frame_gen.running = Some((larp_gpu::dlssfg::Backend::Fsr, 2));
-    select(&mut s, Tab::Graphics, rate);
-    let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "2x maximum", "Now"));
-    assert_eq!(notice.unwrap(), "Active at 2x. FSR supports up to 2x.");
+    select(&mut s, Tab::Picture, rate);
+    let (value, when, _, effect, _) = shown(&s);
+    assert_eq!((value.as_str(), when.as_str()), ("4x", "2x maximum"));
+    assert_eq!(effect.text, "Active at 2x. FSR supports up to 2x.");
     let saved = std::fs::read_to_string(&s.path).unwrap();
     assert!(saved.contains("frame_generation = 4x") && saved.contains("frame_generator = fsr"), "{saved}");
 
     // Back on Auto, with the unlocker loaded at launch, 4x just works.
-    select(&mut s, Tab::Graphics, kind);
+    select(&mut s, Tab::Picture, kind);
     assert!(act(&mut s, Action::Reset, now));
     s.menu.frame_gen.generators[0] = Ok(Cap { most: 4, known: true });
     s.menu.frame_gen.auto = Some(larp_gpu::dlssfg::Backend::Dlss);
+    s.menu.status = None; // as a move to another row does
     for (item, name) in [(kind, "Auto (DLSS)"), (rate, "4x")] {
-        select(&mut s, Tab::Graphics, item);
-        let (value, tag, notice, applies, ready, _) = shown(&s);
-        assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), (name, None, None, "Now", "DLSS, FSR"));
+        select(&mut s, Tab::Picture, item);
+        let (value, when, _, effect, status) = shown(&s);
+        assert_eq!((value.as_str(), when.as_str(), effect.warn), (name, "now", false));
+        assert!(item == kind || status.text.contains("Ready: DLSS, FSR"), "{status:?}");
     }
 
     // With upscaling off neither row applies now, and nothing is ready.
     s.menu.frame_gen.upscaling = false;
+    s.menu.status = None;
     for item in [kind, rate] {
-        select(&mut s, Tab::Graphics, item);
-        let (_, tag, notice, applies, ready, _) = shown(&s);
-        assert_eq!((tag.unwrap().text.as_str(), applies.as_str(), ready.as_str()), ("Not running", "With upscaling on", "None"));
-        assert!(notice.unwrap().contains("upscaling"));
+        select(&mut s, Tab::Picture, item);
+        let (_, when, warn, effect, status) = shown(&s);
+        assert_eq!((when.as_str(), warn), ("Not running", true));
+        assert!(effect.text.contains("upscaling") && status.text.contains("Ready: None"), "{status:?}");
     }
     std::fs::remove_file(s.path).unwrap();
 }
 
-/// An environment pin hides "Applies", but not that nothing runs.
+/// The launch's values are the defaults, and say so where nothing runs.
 #[test]
-fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
+fn a_generator_given_at_the_launch_still_warns_when_it_is_not_loaded() {
     use larp_gpu::dlssfg::{Blocked, Live};
     if !isolated(&[("LARP_FRAME_GENERATOR", "dlss"), ("LARP_FRAME_GENERATION", "2x")]) { return }
     let mut s = open_menu();
     s.opts = crate::settings::options(&s.path, &s.file);
     s.menu.frame_gen = Live { upscaling: true, ..Live::default() };
     s.menu.frame_gen.generators[0] = Err(Blocked::NotInstalled);
-    for (key, label) in [("frame_generator", "DLSS"), ("frame_generation", "2x")] {
-        select(&mut s, Tab::Graphics, Item::Option(key));
+    for (key, value) in [("frame_generator", "default (dlss)"), ("frame_generation", "default (2x)")] {
+        select(&mut s, Tab::Picture, Item::Option(key));
         let v = s.menu.shown.as_ref().unwrap();
-        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-        assert_eq!(row.control, Control::Fixed(label.into()));
-        assert_eq!(row.tag.as_ref().unwrap().text, "Not installed");
-        assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
+        let row = &v.rows[v.selected];
+        assert_eq!((row.value.as_str(), row.when.text.as_str()), (value, "Not installed"));
+        assert!(v.effect.text.contains("not installed"));
     }
+}
+
+/// AURA: what the launch script gives is the default, never a lock: F10 changes it, the choice goes to
+/// the file and wins at the next start, and Del brings the launch's value back.
+#[test]
+fn what_the_launch_gives_can_be_changed_in_f10() {
+    if !isolated(&[("LARP_FRAME_RATE", "60"), ("LARP_MENU_SCALE", "0.85"), ("LARP_HDR", "on")]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-launch-menu-{}.ini", std::process::id()));
+    let text = "[picture]\nframe_rate = default\nmenu_scale = default\nhdr = default\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    crate::settings::ours(option(&s, "menu_scale").unwrap().def, option(&s, "menu_scale").unwrap().written());
+    assert_eq!(overlay::menu_scale(), 85);
+    for (key, launch, first, saved) in [
+        ("frame_rate", 60.0, "default (60)", None),
+        ("menu_scale", 0.85, "default (85%)", Some("90%")),
+        ("hdr", 1.0, "default (on)", Some("off")),
+    ] {
+        select(&mut s, Tab::Picture, Item::Option(key));
+        let row = |s: &State| s.menu.shown.as_ref().map(|v| v.rows[v.selected].clone()).unwrap();
+        assert_eq!((row(&s).value.as_str(), row(&s).control), (first, Control::Step));
+        assert_eq!(option(&s, key).unwrap().written(), Some(launch));
+        assert!(act(&mut s, if saved == Some("off") { Action::Press } else { Action::Step(1) }, Instant::now()));
+        assert!(change::flush(&mut s));
+        let pick = option(&s, key).unwrap().wanted.unwrap();
+        let chosen = option(&s, key).unwrap().def.choices[pick];
+        assert!(saved.is_none_or(|text| text == chosen.text));
+        assert_ne!(chosen.value, launch);
+        // The next start, with the same launch variables.
+        let file = std::fs::read_to_string(&s.path).unwrap();
+        assert!(file.contains(&format!("{key} = {}", chosen.text)), "{file}");
+        let again = crate::settings::options(&s.path, &file::File::parse(&file));
+        assert_eq!(again.iter().find(|o| o.def.key == key).unwrap().written(), Some(chosen.value));
+        select(&mut s, Tab::Picture, Item::Option(key));
+        assert!(act(&mut s, Action::Reset, Instant::now()));
+        select(&mut s, Tab::Picture, Item::Option(key));
+        assert_eq!(row(&s).value, first);
+    }
+    assert_eq!((overlay::menu_scale(), std::fs::read_to_string(&s.path).unwrap().as_str()), (85, text));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn the_mouse_selects_changes_and_scrolls_what_is_drawn() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-menu-click-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "").unwrap();
+    select(&mut s, Tab::Picture, Item::Option("first_person"));
+    let view = s.menu.shown.clone().unwrap();
+    let row = view.selected;
+    let find = |view: &SettingsView, target| {
+        let size = larp_overlay::settings::SIZE;
+        (0..size.height as i32).step_by(8).flat_map(|y| (0..size.width as i32).step_by(8).map(move |x| Point::new(x as f32, y as f32)))
+            .find(|&p| view.target(p) == Some(target)).unwrap()
+    };
+    let now = Instant::now();
+    // Over another row: it is selected. A still pointer does nothing.
+    let other = if row > view.top { row - 1 } else { row + 1 };
+    let hover = Pointer { moved: true, ..Pointer::default() };
+    assert!(!mouse::handle(&mut s, Pointer::default(), find(&view, Target::Row(other)), now));
+    assert!(mouse::handle(&mut s, hover, find(&view, Target::Row(other)), now));
+    assert_eq!(s.menu.selected(), Some(s.menu.items[other]));
+    // A click on the value's right half is the next one, on the left half the one before.
+    let click = Pointer { pressed: true, released: true, ..Pointer::default() };
+    for (target, saved) in [(Target::Next(row), "first_person = on"), (Target::Previous(row), "first_person = off")] {
+        assert!(mouse::handle(&mut s, click, find(&view, target), now));
+        assert!(change::flush(&mut s));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains(saved), "{saved}");
+    }
+    // The wheel moves the list by three rows, within it.
+    let at = find(&view, Target::Row(row));
+    s.menu.shown.as_mut().unwrap().top = 0;
+    s.menu.positions[0].top = 0;
+    let wheel = |wheel| Pointer { wheel, ..Pointer::default() };
+    assert!(!mouse::handle(&mut s, wheel(-1), at, now));
+    assert!(mouse::handle(&mut s, wheel(1), at, now));
+    assert_eq!(s.menu.positions[0].top, 3);
+    assert!(mouse::handle(&mut s, wheel(99), at, now));
+    assert_eq!(s.menu.positions[0].top, view.top_most());
+    assert!(mouse::handle(&mut s, click, find(&view, Target::Tab(2)), now));
+    assert_eq!(s.menu.page, 2);
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn another_row_is_not_edited_when_the_change_before_it_is_not_saved() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    let parent = std::env::temp_dir().join(format!("larp-menu-unsaved-{}", std::process::id()));
+    std::fs::write(&parent, "").unwrap();
+    s.path = parent.join("settings.ini"); // A file as its parent: no save succeeds.
+    let switch = Item::Option("first_person");
+    select(&mut s, Tab::Picture, switch);
+    press(&mut s, CONFIRM);
+    assert!(s.menu.pending.is_some());
+    press(&mut s, DOWN);
+    assert_eq!(s.menu.selected(), Some(switch));
+    assert!(s.menu.status.as_ref().unwrap().problem && s.menu.pending.is_none());
+    std::fs::remove_file(parent).unwrap();
 }

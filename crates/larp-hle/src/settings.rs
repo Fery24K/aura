@@ -63,8 +63,8 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
+    /// The launch's value (a variable of the environment), its text and the number: what
+    /// the option has until the file or F10 says another.
     env: Option<(String, f64)>,
 }
 
@@ -75,7 +75,7 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
-        "overlay_opacity" => Some("80%"),
+        "overlay_opacity" => Some("100%"),
         _ => def.target.layer_default(),
     }
 }
@@ -83,10 +83,9 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.running
+            .map(|i| self.def.choices[i].value)
+            .or_else(|| self.env.as_ref().map(|e| e.1))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -98,6 +97,9 @@ impl Opt {
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
+            }
+            When::Reset if self.def.target == Target::Upscaler && self.wanted.is_some_and(|i| larp_gpu::dlss::waits_for_start(self.def.choices[i].value as u32)) => {
+                When::Start("OptiScaler and DLSS change places at startup")
             }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
@@ -118,6 +120,7 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
+            None if let Some((_, v)) = &self.env => format!("default ({})", self.number(*v)),
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
@@ -249,7 +252,7 @@ fn parse_frame_rate_env(text: &str) -> Option<f64> {
         .map(f64::from)
 }
 
-/// The environment's value for `s`, if a variable fixes it.
+/// The environment's value for `s`, if a variable gives it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
@@ -268,6 +271,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
+            "4" => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -606,8 +610,8 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
     }).collect())
 }
 
-/// The last valid file choice wins, with environment overrides taking
-/// precedence through `Opt::written` on both startup paths.
+/// The last valid file choice wins over the launch's variable (`Opt::written`), on both startup
+/// paths: the other way round a variable of the launch script locked the row in F10.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = definitions()
         .map(|def| Opt {
@@ -677,6 +681,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         .filter_map(|o| {
             o.env
                 .as_ref()
+                .filter(|_| o.running.is_none())
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
@@ -696,13 +701,13 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         if fixed.is_empty() {
             String::new()
         } else {
-            format!("; fixed by the environment: {}", fixed.join(", "))
+            format!("; given at the launch: {}", fixed.join(", "))
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => match o.written() {
+            Some((_, v)) if o.running.is_none() => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            _ => match o.written() {
                 Some(v) => format!("{} from settings.ini", o.number(v)),
                 None => "the title's own, its saved setting".to_owned(),
             },
@@ -749,6 +754,8 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a subsystem init 0.0,
 /// so [`lod_scale_once`] puts the asked value back.
 static LOD_WANT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// AURA: that value is the player's choice, which [`dyn_lod`] leaves as it is.
+static LOD_CHOSEN: AtomicBool = AtomicBool::new(false);
 /// AURA: where the title keeps that scale in the image (`0` until `apps/larp` installed it).
 static LOD_SCALE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// AURA: corrections said so far, to the log's sixteen lines a run.
@@ -766,6 +773,7 @@ pub fn lod_scale_at(at: usize) {
 
 /// The value the `lod_scale` option asks this run for (AURA; `0` = nothing asked).
 fn lod_want(want: Option<f64>) {
+    LOD_CHOSEN.store(want.is_some(), Ordering::Relaxed);
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
 }
 
@@ -809,7 +817,9 @@ fn lod_say(said: &std::sync::atomic::AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    if let Some(bits) = dyn_lod::tick(LOD_WANT.load(Ordering::Relaxed)) {
+    if !LOD_CHOSEN.load(Ordering::Relaxed)
+        && let Some(bits) = dyn_lod::tick(LOD_WANT.load(Ordering::Relaxed))
+    {
         LOD_WANT.store(bits, Ordering::Relaxed);
     }
     let want = LOD_WANT.load(Ordering::Relaxed);
@@ -1257,7 +1267,8 @@ pub unsafe fn applying(block: *mut u8) {
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
-            lod_want(o.written());
+            let drawn = draw_scale.map(|_| scaled_default("lod_scale", o.title.unwrap_or(1.0), draw_scale));
+            lod_want(o.written().or(drawn));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1294,10 +1305,8 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
-                    );
+                if o.def.key == "frame_rate" && was != v {
+                    println!("frame rate     the title's settings held a cap of {was} frames a second: made {v}");
                 }
             }
         }
@@ -1579,7 +1588,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.written().or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1901,7 +1910,9 @@ mod tests {
         assert_eq!(up.written(), Some(f64::from(larp_gpu::dlss::OWN)));
         let mode = opts.iter_mut().find(|o| o.def.target == Target::UpscalerScale).unwrap();
         mode.env = Some(("0.5".into(), 0.5));
-        assert_eq!(mode.written(), Some(0.5));
+        assert_eq!(mode.written(), Some(2.0 / 3.0), "the file's choice before the launch's");
+        (mode.wanted, mode.running) = (None, None);
+        assert_eq!(mode.written(), Some(0.5), "the launch's where there is no choice");
     }
 
     #[test]
@@ -1981,11 +1992,11 @@ mod tests {
         let rate = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
         rate.env = None;
         assert_eq!(rate.written(), Some(40.0));
+        // The launch's is the default; a choice wins over it, and with the choice gone it is back.
         rate.env = Some(("60".to_owned(), 60.0));
+        assert_eq!((rate.written(), rate.text(None)), (Some(40.0), "default (60)".to_owned()));
+        rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), Some(60.0));
-        rate.env = Some(("40".to_owned(), 40.0));
-        rate.running = parse(rate.def, "30").unwrap();
-        assert_eq!(rate.written(), Some(40.0));
         rate.env = None;
         rate.title = Some(40.0);
         rate.running = parse(rate.def, "default").unwrap();
@@ -2003,6 +2014,8 @@ mod tests {
         vignette.env = None;
         assert_eq!(vignette.written(), Some(0.0));
         vignette.env = Some(("on".to_owned(), 1.0));
+        assert_eq!(vignette.written(), Some(0.0));
+        vignette.running = None;
         assert_eq!(vignette.written(), Some(1.0));
         let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
         haze.env = None;
@@ -2071,6 +2084,18 @@ mod tests {
         assert_eq!(highest, f64::from(larp_gpu::overlay::advisor::HIGHEST_CAP));
     }
 
+    /// Up from the first row (round to the last) to the row of `key`.
+    fn go_up_to(key: &str) {
+        for _ in 0..40 {
+            input(UP, true);
+            input(0, false);
+            if state().as_ref().and_then(|s| s.menu.selected_key()) == Some(key) {
+                return;
+            }
+        }
+        panic!("no row {key}");
+    }
+
     #[test]
     fn perf_alerts_round_trips_the_file_and_switches_live_in_f10() {
         use larp_gpu::overlay::advisor::{self, Mode};
@@ -2111,11 +2136,11 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP); // Wrap to performance alerts at the bottom of Display.
+        go_up_to("perf_alerts");
         for (action, label, mode) in [
             (LEFT, "auto", Mode::Auto),
-            (LEFT, "off", Mode::Off),
+            (RIGHT, "always", Mode::Always),
+            (RIGHT, "off", Mode::Off),
             (RESET, "default", Mode::Auto),
             (RIGHT, "always", Mode::Always),
         ] {
@@ -2171,12 +2196,7 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP);
-        press(UP); // Overlay opacity
-        press(UP); // Settings menu size
-        press(UP); // Performance overlay position
-        press(UP); // Performance overlay size
+        go_up_to("panel_scale");
         if case == "50" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);
@@ -2192,13 +2212,15 @@ mod tests {
                 assert!(!QUEUED.load(Ordering::Acquire));
             }
         } else {
-            assert_eq!(panel_scale(), 124);
-            press(RIGHT);
-            press(DOWN);
-            press(UP);
-            press(RESET);
-            assert_eq!(panel_scale(), 124);
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            // The launch's value is the default: the player's own comes first.
+            assert_eq!(panel_scale(), 75);
+            for (action, label, percent) in [(RESET, "default", 124), (RIGHT, "150%", 150), (RESET, "default", 124)] {
+                press(action);
+                press(DOWN);
+                press(UP);
+                assert_eq!(panel_scale(), percent);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("75%", label));
+            }
         }
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));

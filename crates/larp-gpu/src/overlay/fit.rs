@@ -4,10 +4,10 @@
 use super::PanelPosition;
 use larp_overlay::{Notice, Point, Size, settings::SIZE};
 
-// F9 and notices share a type scale. Keep the smallest HUD body text
-// at 11 pixels when possible, including at reduced user zoom.
-const HUD_SCALE: f32 = 0.64;
-const MIN_TEXT_SCALE: f32 = 11.0 / 13.5;
+// AURA: the sizes of before 0.8.0: F9 and the notices are drawn at 0.75 of their design at 1080p, a glyph
+// (18 high) never under 10 pixels, F10 at its design there.
+const HUD_SCALE: f32 = 0.5;
+const MIN_TEXT_SCALE: f32 = 10.0 / 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Fit {
@@ -30,9 +30,9 @@ pub(super) fn settings((width, height): (u32, u32), percent: u32) -> Option<Fit>
     if width == 0 || height == 0 {
         return None;
     }
-    // Fit the whole design to a 1600 x 900 reference frame. The same
+    // Fit the whole design to a 1920 x 1080 reference frame. The same
     // transform drives glyph rasterization and inverse pointer mapping.
-    let base = (width as f32 / 1600.0).min(height as f32 / 900.0);
+    let base = (width as f32 / 1920.0).min(height as f32 / 1080.0);
     let margin = (12.0 * base).round() as u32;
     let scale = (base * (percent.clamp(75, 115) as f32 / 100.0))
         .min((width - 2 * margin) as f32 / SIZE.width)
@@ -139,22 +139,19 @@ mod tests {
             fps: Some(60.0), render: Some(([1280, 720], [1920, 1080])), ..Default::default()
         };
         let compact = view.size();
-        view.frames_ms = vec![16.7; 120];
-        view.frame_generation = Some(larp_overlay::perf::FrameGeneration {
-            backend: "DLSS".into(), ratio: 2.0, fps: 120.0,
-        });
-        let graph = view.size();
-        for (output, menu, hud, with_graph, banner) in [
-            ((1920, 1080), (1272, 756), (269, 114), (269, 173), (384, 86)),
-            ((2560, 1440), (1696, 1008), (358, 152), (358, 230), (512, 115)),
-            ((3840, 2160), (2544, 1512), (538, 228), (538, 346), (768, 173)),
+        view.full = Some(Default::default());
+        let full = view.size();
+        for (output, menu, hud, with_all, banner) in [
+            ((1920, 1080), (952, 637), (288, 101), (288, 200), (414, 40)),
+            ((2560, 1440), (1269, 849), (384, 134), (384, 266), (552, 53)),
+            ((3840, 2160), (1904, 1274), (576, 201), (576, 399), (828, 80)),
         ] {
             let pixels = |size: Size, fit: Fit| {
                 ((size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)
             };
             assert_eq!(pixels(SIZE, settings(output, 100).unwrap()), menu);
             assert_eq!(pixels(compact, corner(output, compact, 100, PanelPosition::TopLeft).unwrap()), hud);
-            assert_eq!(pixels(graph, corner(output, graph, 100, PanelPosition::TopLeft).unwrap()), with_graph);
+            assert_eq!(pixels(full, corner(output, full, 100, PanelPosition::TopLeft).unwrap()), with_all);
             let fit = notice(output, Room::default(), &progress).unwrap();
             assert_eq!(pixels(progress.size(fit.most), fit), banner);
         }
@@ -192,7 +189,7 @@ mod tests {
         ] {
             for percent in [75, 100, 115] {
                 let panel = settings(output, percent).unwrap();
-                let base = (output.0 as f32 / 1600.0).min(output.1 as f32 / 900.0);
+                let base = (output.0 as f32 / 1920.0).min(output.1 as f32 / 1080.0);
                 assert_eq!(panel.scale, base * (percent as f32 / 100.0));
                 let w = (SIZE.width * panel.scale).round() as u32;
                 let h = (SIZE.height * panel.scale).round() as u32;
@@ -206,7 +203,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(settings((3440, 1440), 100).unwrap().scale, 1.6);
+        assert_eq!(settings((3840, 1440), 100).unwrap().scale, 1440.0 / 1080.0);
     }
 
     #[test]
@@ -216,10 +213,10 @@ mod tests {
         for percent in [75, 100, 125, 150, 200] {
             let fit = corner(output, compact, percent, PanelPosition::TopLeft).unwrap();
             assert_eq!((fit.x, fit.y), (17, 17));
-            let expected = (0.96 * percent as f32 / 100.0).max(11.0 / 13.5);
+            let expected = (0.75 * percent as f32 / 100.0).max(10.0 / 18.0);
             assert!((fit.scale - expected).abs() < 0.001);
         }
-        assert!(corner((1280, 720), compact, 75, PanelPosition::TopLeft).unwrap().scale * 13.5 >= 11.0);
+        assert!(corner((1280, 720), compact, 75, PanelPosition::TopLeft).unwrap().scale * 18.0 >= 9.99);
         let full = Size::new(316.0, 660.0);
         for output in [(1280, 720), (320, 720), (1920, 1080), (3840, 2160)] {
             let fit = corner(output, full, 200, PanelPosition::TopLeft).unwrap();

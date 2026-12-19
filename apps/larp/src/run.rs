@@ -449,12 +449,14 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
+    // OptiScaler, where it was chosen, first: it takes the place of DLSS's core.
     let mut ready = false;
-    for (upscaler, name, prepared) in [
+    let optiscaler = dlss::optiscaler_asked().then(|| (dlss::OPTISCALER, "OptiScaler", dlss::prepare_optiscaler()));
+    for (upscaler, name, prepared) in optiscaler.into_iter().chain([
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
         (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
-    ] {
+    ]) {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -468,7 +470,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
-        not_used("none of DLSS, FSR and XeSS is there");
+        not_used("none of DLSS, FSR, XeSS and OptiScaler is there");
         return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not

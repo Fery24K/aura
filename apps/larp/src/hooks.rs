@@ -1391,11 +1391,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => {
-            // Only a successfully installed loading barrier can replace the menu input hold.
-            larp_gpu::pipeline::render_phase_wait_installed();
-            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
-        }
+        Ok(()) => tracing::info!("pipelines: the menu's input waits for the startup's, and the title at its render phases"),
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }

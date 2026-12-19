@@ -10,8 +10,7 @@ mod fit;
 pub mod perf;
 mod places;
 
-pub use perf::settings_stats;
-pub use places::{SettingsTransform, hide, settings_point, settings_point_is_current, settings_transform, show_settings};
+pub use places::{hide, settings_point, settings_point_is_current, show_settings};
 pub(crate) use copy::record;
 pub(crate) use places::{hide_alert, hide_corner, hide_top, menu_shown, show_notice, show_perf, show_progress, shown, top_shown};
 
@@ -64,7 +63,7 @@ impl PanelPosition {
 
 static POSITION: AtomicU32 = AtomicU32::new(0);
 static MENU_PERCENT: AtomicU32 = AtomicU32::new(100);
-static OPACITY: AtomicU32 = AtomicU32::new(80);
+static OPACITY: AtomicU32 = AtomicU32::new(100);
 
 pub fn ask_panel_position(position: PanelPosition) {
     POSITION.store(position as u32, Ordering::Relaxed);

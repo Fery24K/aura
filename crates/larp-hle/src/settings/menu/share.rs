@@ -14,7 +14,7 @@ fn path(s: &State) -> std::path::PathBuf {
 /// Writes the options' values that are not the default, and the controls.
 pub(super) fn export(s: &State) -> Result<String, String> {
     let mut out = String::from(
-        "; F10 settings and controls, exported. F10 > Graphics > Import settings reads this file\n\
+        "; F10 settings and controls, exported. F10 > Picture > Import settings reads this file\n\
          ; when it lies beside settings.ini.\n[larp-settings]\nformat = larp-settings\nversion = 1\n\n[settings]\n",
     );
     let mut settings = 0;

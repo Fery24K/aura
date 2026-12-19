@@ -96,7 +96,7 @@ pub enum Target {
     NightFloor,
     /// How the street's light moves without ray tracing (`larp_gpu::ask_street`): 0 v11's, 1 new.
     StreetLight,
-    /// How much light the shade gets (`larp_gpu::ask_look`): 0 v11's, 1 between, 2 contrast.
+    /// How much light the shade gets (`larp_gpu::ask_look`): 0 v16's, 1 v11's, 2 between, 3 contrast.
     ShadeLook,
     /// A part of it set apart (`larp_gpu::ask_look_part`): 0 the street's share, 1 under a roof,
     /// 2 the darkest crease.
@@ -154,7 +154,7 @@ impl Target {
             Target::IndirectLight => Some("stabilized"),
             Target::NightFloor => Some("off"),
             Target::StreetLight => Some("new"),
-            Target::ShadeLook => Some("v11"),
+            Target::ShadeLook => Some("v16"),
             Target::ShadePart(_) => Some("as Shade says"),
             Target::RoomFloor => Some("as in v12"),
             Target::RoomUnits => Some("v13"),
@@ -352,8 +352,8 @@ pub struct Setting {
     pub target: Target,
     pub choices: &'static [Choice],
     pub when: When,
-    /// An environment variable that sets the same thing and wins over
-    /// the file.
+    /// An environment variable that sets the same thing: the default where
+    /// the file has no choice.
     pub env: Option<&'static str>,
 }
 
@@ -376,7 +376,7 @@ impl Setting {
     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
     pub const fn at_launch(&self) -> bool {
         // AURA: the output size is in F10 and `settings.ini` again (the next start takes it),
-        // `LARP_RESOLUTION` still overrides it: AURA's launch scripts set no variable for it,
+        // `LARP_RESOLUTION` is its default: AURA's launch scripts set no variable for it,
         // and with the row hidden the size could not be changed at all.
         false
     }
@@ -624,9 +624,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR, XeSS or OptiScaler (FSR 3.1/4 on any card, from the next start) to change the render scale.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("optiscaler", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -723,9 +723,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside aura.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames. DLSS: RTX 40/50 or the unlocker. FSR and MVFG: 2x on any card, at once. XeSS: 2x, from the next start.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -919,9 +919,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "shade_look",
         page: Page::Picture,
         label: "Shade",
-        about: "Light in the shade without ray tracing. v11: as before. middle, contrast: darker shade, stronger black.",
+        about: "Light in the shade without ray tracing. v16: rooms keep their shadows by day. v11: as before, paler rooms. middle, contrast: darker shade.",
         target: Target::ShadeLook,
-        choices: &[c("v11", 0.0), c("middle", 1.0), c("contrast", 2.0)],
+        choices: &[c("v16", 0.0), c("v11", 1.0), c("middle", 2.0), c("contrast", 3.0)],
         when: When::Now,
         env: Some("LARP_AMBIENT_LOOK"),
     },

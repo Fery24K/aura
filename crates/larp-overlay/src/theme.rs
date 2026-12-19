@@ -331,39 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn translucent_surfaces_keep_premultiplied_edges_and_solid_ink_in_every_preset() {
-        use crate::{Canvas, Point, Rect, Size, text::{Face, TextStyle}};
-        for name in PRESETS {
-            let t = Theme::parse(name);
-            for (opacity, alpha) in [(40, 102), (80, 204), (100, 255)] {
-                let mut c = Canvas::panel(Size::new(144.0, 64.0), 1.0, t.bg, opacity);
-                c.surface(Rect::new(12.0, 12.0, 56.0, 40.0), 4.0, t.panel);
-                c.surface(Rect::new(76.0, 12.0, 56.0, 40.0), 4.0, t.surface);
-                c.text(Point::new(19.0, 39.0), "60", TextStyle::new(Face::Bold, 24.0), t.fg);
-                c.circle(Point::new(100.0, 32.0), 6.0, t.accent);
-                c.outline(Rect::new(0.0, 0.0, 144.0, 64.0), 10.0, 1.0, t.line);
-                let p = c.finish(10.0);
-                let at = |x: usize, y: usize| (p.pixels[y * 144 + x], p.alpha[y * 144 + x]);
-                for (x, colour) in [(6, t.bg), (61, t.panel), (118, t.surface)] {
-                    let rgb = colour.0.map(|v| ((u16::from(v) * u16::from(alpha) + 127) / 255) as u8);
-                    assert_eq!(at(x, 32), (rgb, alpha), "{name} {opacity}");
-                }
-                assert_eq!(at(100, 32), (t.accent.0, 255));
-                assert_eq!(at(72, 0), (t.line.0, 255));
-                assert_eq!(at(0, 0), ([0; 3], 0));
-                assert!((0..10).any(|x| (1..255).contains(&at(x, 0).1)));
-                assert!((15..50).any(|y| (18..55).any(|x| at(x, y) == (t.fg.0, 255))));
-                assert!(p.pixels.iter().zip(&p.alpha).all(|(rgb, a)| rgb.iter().all(|v| v <= a)));
-                for y in 0..10 {
-                    for x in 0..10 {
-                        assert_eq!(at(x, y), at(143 - x, 63 - y));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn presets_match_launcher_css() {
         let css = include_str!("../../../launcher/src/theme.css");
         for name in PRESETS {

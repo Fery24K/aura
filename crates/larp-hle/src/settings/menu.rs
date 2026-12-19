@@ -17,7 +17,7 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use larp_gpu::overlay;
-use larp_overlay::{SettingsView, Vram, settings::{Status, Target}};
+use larp_overlay::{SettingsView, settings::{Status, Target}};
 
 use super::{Opt, State};
 use catalog::{Item, Tab};
@@ -77,9 +77,9 @@ struct CloseHold {
 
 #[derive(Clone, Copy, Default)]
 struct Position {
-    // Row indices change when a dependent setting appears or disappears.
     item: Option<Item>,
-    scroll: f32,
+    /// The first row shown.
+    top: usize,
 }
 
 struct Pending {
@@ -102,20 +102,24 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     swallow: Option<CloseHold>,
     status: Option<Status>,
-    hover: Option<Target>,
-    drag: Option<mouse::Drag>,
-    // The same rows as the picture under the pointer. Headings have no item.
-    items: Vec<Option<Item>>,
+    // The same rows as the picture under the pointer.
+    items: Vec<Item>,
     shown: Option<SettingsView>,
     reveal: bool,
-    limiter_seen: u64,
     sampled: Option<Instant>,
-    stats: (Option<f32>, Option<Vram>),
-    /// How each frame generator stands, sampled with `stats`.
+    /// How each frame generator stands, sampled every half second.
     frame_gen: larp_gpu::dlssfg::Live,
 }
 
 impl Menu {
+    #[cfg(test)]
+    pub(super) fn selected_key(&self) -> Option<&'static str> {
+        match self.selected() {
+            Some(Item::Option(key)) => Some(key),
+            _ => None,
+        }
+    }
+
     fn selected(&self) -> Option<Item> {
         self.positions[self.page].item
     }
@@ -134,7 +138,6 @@ impl Menu {
     fn leave(&mut self) {
         self.status = None;
         self.armed = false;
-        self.drag = None;
     }
 }
 
@@ -144,10 +147,8 @@ enum Action {
     Tab(usize),
     Step(i32),
     Press,
-    Fraction(f32),
     Reset,
-    Scroll(f32),
-    Release,
+    Scroll(usize),
     Close(u32),
 }
 
@@ -166,34 +167,20 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
                 return true;
             }
             s.menu.page = page;
-            s.menu.hover = None;
         }
         Action::Select(item) => {
             if s.menu.selected() == Some(item) {
                 return false;
             }
             s.menu.leave();
-            // A setting that only shows with the new choice must not be
-            // edited when that choice was not saved.
             if !change::flush(s) {
                 return true;
             }
             s.menu.positions[s.menu.page].item = Some(item);
         }
-        Action::Scroll(to) => {
-            let Some(view) = &s.menu.shown else { return false };
-            let scroll = to.clamp(0.0, view.scroll_most());
-            if scroll == view.scroll {
-                return false;
-            }
-            s.menu.positions[s.menu.page].scroll = scroll;
-            s.menu.hover = None;
-        }
-        Action::Release => {
-            s.menu.drag = None;
-            let waiting = s.menu.pending.is_some();
-            change::flush(s);
-            return waiting;
+        Action::Scroll(top) => {
+            let before = std::mem::replace(&mut s.menu.positions[s.menu.page].top, top);
+            return before != top;
         }
         _ => {
             let Some(item) = s.menu.selected() else { return false };
@@ -203,16 +190,11 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
     true
 }
 
-fn output() -> (u32, u32) {
-    super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size
-}
-
 fn option<'a>(s: &'a State, key: &str) -> Option<&'a Opt> {
     s.opts.iter().find(|o| o.def.key == key)
 }
 
 #[cfg(test)]
 pub(crate) fn first_binding_row() -> usize {
-    catalog::groups(Tab::KeyBindings).iter().flat_map(|g| g.items)
-        .position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
+    catalog::items(Tab::Controls).iter().position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
 }

@@ -8,16 +8,15 @@
 //! about D3D12, windows, files or the game: `larp-gpu` blends the pictures
 //! into the frame and `larp-hle` fills the settings.
 //!
-//! Lengths are in design units: pixels of a 1280 x 720 picture.
+//! Lengths are in design units: pixels of the picture at a scale of one.
 
 pub mod canvas;
+mod classic;
 pub mod geometry;
 pub mod notice;
 pub mod perf;
 pub mod settings;
-pub mod text;
 pub mod theme;
-pub mod widgets;
 
 pub use canvas::{Canvas, Picture};
 pub use geometry::{Point, Rect, Size};
@@ -64,12 +63,13 @@ pub struct Vram {
     pub used: u64,
     pub target: Option<u64>,
     pub budget: u64,
-    /// What holds it, largest first. Drawn as segments of the bar.
+    /// What holds it, largest first, and what fills it up.
     pub pools: Vec<Pool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
     pub name: String,
+    pub colour: Rgb,
     pub bytes: u64,
 }

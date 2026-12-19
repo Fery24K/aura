@@ -4,12 +4,14 @@
 use super::*;
 use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choice, scaled_default};
 use larp_game::settings::{Setting, Target, When};
-use larp_overlay::settings::Control;
 
 const PAUSE: Duration = Duration::from_millis(400);
 
 pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     let def = opt.def;
+    if let Some((_, v)) = opt.env {
+        return Some(v);
+    }
     match def.target {
         Target::Upscaler => Some(f64::from(larp_gpu::dlss::default_upscaler())),
         Target::UpscalerScale => Some(f64::from(larp_gpu::dlss::default_scale(crate::console::current()))),
@@ -32,9 +34,6 @@ fn hidden(def: &Setting, index: usize) -> bool {
 }
 
 pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
-    if let Some((_, value)) = opt.env {
-        return Some(value);
-    }
     let def = opt.def;
     let pick = s.menu.shown_index(Item::Option(def.key)).or(opt.wanted);
     match pick {
@@ -53,8 +52,7 @@ pub(super) struct Steps {
 impl Steps {
     pub fn option(s: &State, opt: &Opt) -> Self {
         let def = opt.def;
-        let mut order = catalog::order(def);
-        order.retain(|&i| !hidden(def, i));
+        let order: Vec<_> = (0..def.choices.len()).filter(|&i| !hidden(def, i)).collect();
         let at = effective(s, opt).and_then(|v| order.iter().enumerate()
             .min_by(|&(_, &a), &(_, &b)| {
                 (def.choices[a].value - v).abs().total_cmp(&(def.choices[b].value - v).abs())
@@ -62,11 +60,11 @@ impl Steps {
         Self { order, at }
     }
 
-    fn next(&self, action: Action, switch: bool) -> Option<usize> {
+    fn next(&self, action: Action) -> Option<usize> {
         let last = self.order.len().checked_sub(1)?;
         let index = match action {
-            Action::Fraction(f) => (f.clamp(0.0, 1.0) * last as f32).round() as usize,
-            Action::Press if switch => usize::from(self.at == Some(0)),
+            // Round and round, as a pad's A and Enter have no way back.
+            Action::Press => self.at.map_or(0, |at| (at + 1) % (last + 1)),
             Action::Step(d) => self.at.map_or(0, |at| at.saturating_add_signed(d as isize).min(last)),
             _ => return None,
         };
@@ -97,14 +95,10 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
             return true;
         }
     }
-    let (steps, switch) = match item {
+    let steps = match item {
         Item::Option(key) => {
             let Some(opt) = option(s, key) else { return false };
-            let kind = catalog::kind(opt.def);
-            if opt.env.is_some() || kind == catalog::Kind::Fixed {
-                return false;
-            }
-            (Steps::option(s, opt), kind == catalog::Kind::Switch)
+            Steps::option(s, opt)
         }
         Item::Control(Id::ResetDefaults) => {
             if action != Action::Press {
@@ -124,8 +118,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         }
         Item::Control(id) => {
             let at = s.menu.shown_index(item).unwrap_or_else(|| controls::index(id));
-            let switch = matches!(controls::control(id, Some(at), false), Control::Switch(_));
-            (Steps { order: (0..controls::count(id)).collect(), at: Some(at) }, switch)
+            Steps { order: (0..controls::count(id)).collect(), at: Some(at) }
         }
     };
     if action == Action::Reset {
@@ -133,7 +126,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         commit(s, item, None);
         return true;
     }
-    let Some(index) = steps.next(action, switch) else { return false };
+    let Some(index) = steps.next(action) else { return false };
     if let Item::Option(key) = item && let Some(o) = option(s, key)
         && previews(o.def)
     {
@@ -173,10 +166,19 @@ pub(super) fn first_person(s: &mut State) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.env.is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
+    if to.is_some_and(|i| hidden(s.opts[o].def, i)) {
         return;
     }
+    // AURA: the recommended file names these three, and a draw distance does nothing to one that
+    // has a choice of its own.
+    if s.opts[o].def.target == Target::DrawScale && to.is_some() {
+        for key in ["lod_scale", "grass_lod", "small_cull_threshold"] {
+            if let Some(i) = s.opts.iter().position(|o| o.def.key == key && o.wanted.is_some()) {
+                change(s, i, None);
+            }
+        }
+    }
+    let opt = &mut s.opts[o];
     s.menu.status = None;
     if opt.wanted == to {
         if previews(opt.def) {
@@ -198,8 +200,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
-    let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let (label, value) = (def.label, opt.text(to));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({tag})"),
@@ -211,7 +212,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            ours(def, to.map(|i| def.choices[i].value));
+            ours(def, opt.written());
             if w == When::Now {
                 "at once, by the layer"
             } else {

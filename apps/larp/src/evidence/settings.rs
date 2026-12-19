@@ -37,7 +37,7 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         Target::OutputSize { .. } => settings::output_choice(t).map(|(w, h)| settings::size(w, h)),
         Target::Upscaler | Target::FrameGenerator => match t {
             "0" | "3" if s.target == Target::Upscaler => num(),
-            "1" | "2" => num(),
+            "1" | "2" | "4" => num(),
             _ => choice(s, t),
         },
         Target::Sharpening if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -278,6 +278,7 @@ impl Settings {
             dlss::DLSS => "dlss",
             dlss::FSR => "fsr",
             dlss::XESS => "xess",
+            dlss::OPTISCALER => "optiscaler",
             _ => bail!("unknown upscaler"),
         };
         self.fields.extend([

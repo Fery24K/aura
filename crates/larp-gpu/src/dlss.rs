@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::console::Console;
@@ -69,6 +69,9 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+/// OptiScaler (GPL-3.0, its own library): an NGX core that answers DLSS's calls with FSR 3.1, FSR 4 or XeSS, on any
+/// card. It takes the place of NVIDIA's core for a whole run, so it comes and goes with a start.
+pub const OPTISCALER: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -83,8 +86,8 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, XeSS and OptiScaler, by their number less one, cannot answer in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -104,7 +107,8 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => ngx().is_some(),
+        OPTISCALER => optiscaler_loaded(),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
         _ => true,
@@ -116,6 +120,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         XESS => "XeSS",
+        OPTISCALER => "OptiScaler",
         _ => "the title's own",
     }
 }
@@ -139,8 +144,10 @@ pub fn default_upscaler() -> u32 {
 
 fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
     match requested {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
-        u if available(u) => u,
+        u if u != DEFAULT && available(u) => u,
+        // One of the two NGX cores is loaded for the whole run: the other waits for the next start.
+        DLSS if available(OPTISCALER) => OPTISCALER,
+        DEFAULT | OPTISCALER => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
         _ => OWN,
     }
 }
@@ -153,6 +160,9 @@ fn evidence_resolves_auto_and_explicit_backends_like_play() {
     assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
     assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
     assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
+    assert_eq!(resolve_upscaler(OPTISCALER, |_| true), OPTISCALER);
+    assert_eq!(resolve_upscaler(OPTISCALER, |u| u != OPTISCALER), DLSS, "until the next start");
+    assert_eq!(resolve_upscaler(DLSS, |u| u != DLSS), OPTISCALER, "until the next start");
 }
 
 // Play has already probed the runtimes. Full only needs to probe the
@@ -192,7 +202,7 @@ fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -
     console == Console::SeriesX
         // AURA: FSR's and XeSS's native AA too, at the same sizes and pool checks as DLAA (the
         // render size is the output's whichever upscaler takes it).
-        || (matches!(upscaler, DLSS | FSR | XESS)
+        || (matches!(upscaler, DLSS | FSR | XESS | OPTISCALER)
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
 
@@ -250,7 +260,7 @@ fn native_fallback(taken: u64) -> bool {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS | OPTISCALER)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -312,7 +322,9 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
+    if waits_for_start(asked) {
+        said.push(format!("{} starts with the game: restart it.", name(asked)));
+    } else if matches!(asked, DLSS | FSR | XESS | OPTISCALER) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
     }
@@ -325,6 +337,7 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push("DLSS is active.".to_owned()),
+            OPTISCALER => said.push("OptiScaler is active.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
             XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
             _ => {}
@@ -383,7 +396,7 @@ pub(crate) fn on() -> bool {
 // Use only the selected, available DLSS backend and replace the provisional
 // scale as soon as the title sizes its targets (including tile rounding).
 fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
-    (upscaler_of(selected) == DLSS)
+    matches!(upscaler_of(selected), DLSS | OPTISCALER)
         .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -450,7 +463,7 @@ fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) 
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
     // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    let unit = if matches!(backend, DLSS | OPTISCALER) && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -665,6 +678,8 @@ pub(crate) struct Ngx {
     preset: u32,
     negate_jitter: bool,
     rr_available: bool,
+    /// OptiScaler's, not NVIDIA's: it answers Super Resolution alone.
+    optiscaler: bool,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -674,9 +689,30 @@ unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
-/// The core, once [`prepare`] made it ready.
+/// NVIDIA's core, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
-    NGX.get()
+    NGX.get().filter(|ngx| !ngx.optiscaler)
+}
+
+/// Why DLSS is not there where the card has it and OptiScaler was chosen.
+const REPLACED: &str = "OptiScaler has its place in this run";
+
+fn optiscaler_loaded() -> bool {
+    NGX.get().is_some_and(|ngx| ngx.optiscaler)
+}
+
+/// OptiScaler was chosen before the game's start.
+pub fn optiscaler_asked() -> bool {
+    ASKED_UPSCALER.load(Relaxed) == OPTISCALER
+}
+
+/// `upscaler` is there with the next start only: it needs the NGX core this run did not load.
+pub fn waits_for_start(upscaler: u32) -> bool {
+    match upscaler {
+        OPTISCALER => !optiscaler_loaded() && MISSING[OPTISCALER as usize - 1].get().is_none(),
+        DLSS => MISSING[0].get().is_some_and(|why| why == REPLACED),
+        _ => false,
+    }
 }
 
 pub fn rr_available() -> bool {
@@ -852,7 +888,40 @@ pub fn prepare() -> Result<String, String> {
     if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
-    let (module, core) = load_core()?;
+    if optiscaler_loaded() {
+        return Err(REPLACED.to_owned());
+    }
+    start(&host.device, load_core()?, false)
+}
+
+/// As [`prepare`], with OptiScaler for the core and on any card: from the folder `LARP_OPTISCALER_PATH` names, or
+/// `optiscaler` beside the program. The library carries NGX's own file name there, which is how it knows to answer
+/// NGX's calls and to hook nothing of the program.
+pub fn prepare_optiscaler() -> Result<String, String> {
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
+    start(&host.device, load_optiscaler()?, true)
+}
+
+fn load_optiscaler() -> Result<(usize, String), String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let folder = std::env::var_os("LARP_OPTISCALER_PATH").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    let folder = folder.or_else(|| Some(std::env::current_exe().ok()?.with_file_name("optiscaler")));
+    let path = folder.ok_or("no folder of the program's")?.join("nvngx.dll");
+    if !path.is_file() {
+        return Err("no optiscaler\\nvngx.dll beside aura.exe".to_owned());
+    }
+    let path = path.display().to_string();
+    let w = wide(&path);
+    // SAFETY: a terminated, absolute path; its own folder is searched for what it needs.
+    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        return Err(format!("{path} does not load: {}", std::io::Error::last_os_error()));
+    }
+    Ok((module as usize, path))
+}
+
+/// Initialises the loaded `core` on `device` and keeps its functions for the run.
+fn start(device: &ID3D12Device, (module, core): (usize, String), optiscaler: bool) -> Result<String, String> {
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -926,7 +995,7 @@ pub fn prepare() -> Result<String, String> {
             NGX_ENGINE_CUSTOM,
             c"1.0".as_ptr().cast(),
             data.as_ptr(),
-            host.device.as_raw(),
+            device.as_raw(),
             NGX_VERSION_API,
             info,
         )
@@ -947,7 +1016,7 @@ pub fn prepare() -> Result<String, String> {
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
-    let rr_available = rr_capable && rr_runtime_present(model.as_deref());
+    let rr_available = !optiscaler && rr_capable && rr_runtime_present(model.as_deref());
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     drop(held);
@@ -976,6 +1045,7 @@ pub fn prepare() -> Result<String, String> {
         preset,
         negate_jitter,
         rr_available,
+        optiscaler,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
@@ -2821,6 +2891,151 @@ mod tests {
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    /// OptiScaler's own library on the card, without the title: a flat picture goes in at half the size and comes out
+    /// whole and of the same colour. `LARP_OPTISCALER_PATH` names the folder.
+    #[test]
+    #[ignore = "needs OptiScaler's files and a card"]
+    fn optiscaler_upscales_a_flat_picture() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const FLAT: [f32; 4] = [0.5, 0.25, 0.125, 1.0];
+        let (render, output) = ([640u32, 360], [1280u32, 720]);
+        // SAFETY: plain creations on a device of the test's own, each run waited for before its memory is used again.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            println!("{}", super::start(&device, super::load_optiscaler().unwrap(), true).unwrap());
+            let ngx = super::NGX.get().unwrap();
+            let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let run = |n: u64| {
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, n).unwrap();
+                fence.SetEventOnCompletion(n, Default::default()).unwrap();
+                device.GetDeviceRemovedReason().unwrap();
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+            };
+            let make = |heap, dimension, [w, h]: [u32; 2], format, flags, state| {
+                let buffer = dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Width: u64::from(w),
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: if buffer { D3D12_TEXTURE_LAYOUT_ROW_MAJOR } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                let mut made: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let (target, uav) = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let (drawn, written) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let texture = |size, format, flags, state| {
+                make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, size, format, flags, state)
+            };
+            let inputs = [(hdr, FLAT), (DXGI_FORMAT_R32_FLOAT, [0.02; 4]), (DXGI_FORMAT_R16G16_FLOAT, [0.0; 4])]
+                .map(|(format, value)| (texture(render, format, target, drawn), value));
+            let out = texture(output, hdr, uav, written);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let turn = |resource: &ID3D12Resource, from, to| {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::transmute_copy(resource),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: from,
+                            StateAfter: to,
+                        }),
+                    },
+                }]);
+            };
+            for (i, (resource, value)) in inputs.iter().enumerate() {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
+                device.CreateRenderTargetView(resource, None, at);
+                list.ClearRenderTargetView(at, value, None);
+                turn(resource, drawn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            run(1);
+            let ctx = super::Context {
+                flags: super::FFX_HDR | super::FFX_DEPTH_INVERTED | super::FFX_AUTO_EXPOSURE,
+                max_render: render,
+                max_upscale: output,
+                feature: Mutex::default(),
+                rr_feature: Mutex::default(),
+                dispatches: super::AtomicU64::new(0),
+                fsr: None,
+                xess: None,
+            };
+            let request = feature_request(Console::SeriesS, None, render, render, output, true);
+            let feature = super::make_feature(ngx, &ctx, list.as_raw(), request).expect("a feature");
+            run(2);
+            let map = super::Map { params: feature.params as *mut super::Params, layout: ngx.layout };
+            let [color, depth, vectors] = [0, 1, 2].map(|i: usize| inputs[i].0.as_raw());
+            for frame in 0..8u64 {
+                let (jitter, none) = ([0.25, -0.25], [1.0; 2]);
+                super::set_eval_common(&map, color, out.as_raw(), depth, vectors, None, jitter, none, render, 16.6, 1.0, frame == 0);
+                let result = (ngx.evaluate)(list.as_raw(), feature.handle as *const _, map.params, std::ptr::null());
+                assert!(super::succeeded(result), "frame {frame}: {result:#x}");
+                run(3 + frame);
+            }
+            let pitch = output[0] * 8;
+            let back = make(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DIMENSION_BUFFER, [pitch * output[1], 1], DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            turn(&out, written, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: hdr, Width: output[0], Height: output[1], Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&out),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            run(20);
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let half = |h: u16| f32::from_bits((u32::from(h & 0x7fff) << 13) + (112 << 23));
+            for [x, y] in [[640, 360], [100, 100], [1200, 650]] {
+                let texel = at.cast::<u16>().add((y * output[0] + x) as usize * 4);
+                let got = [0, 1, 2].map(|c| half(texel.add(c).read()));
+                println!("{x},{y}: {got:?}");
+                assert!(got.iter().zip(FLAT).all(|(g, w)| (g - w).abs() < 0.02), "{x},{y}: {got:?}");
+            }
+            drop(feature);
         }
     }
 }

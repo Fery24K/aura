@@ -22,7 +22,7 @@ struct Choice {
 pub(super) struct Report {
     /// A warning beside the label.
     pub tag: Option<String>,
-    /// For the information panel, before the description.
+    /// In place of when a change takes effect.
     pub notice: Option<String>,
     /// Instead of "Now", where the choice does not apply now.
     pub applies: Option<&'static str>,
@@ -45,10 +45,10 @@ pub(super) fn report(s: &State, key: &str) -> Report {
     }
 }
 
-/// "Generating now" and "Ready now" for the information panel.
-pub(super) fn facts(s: &State, key: &str) -> Vec<(String, String)> {
+/// What generates now and what could, on the two rows.
+pub(super) fn status(s: &State, key: &str) -> Option<Status> {
     if !matches!(key, MULTIPLIER | GENERATOR) {
-        return Vec::new();
+        return None;
     }
     let live = &s.menu.frame_gen;
     let running = live.running.map_or_else(|| "Off".into(), |(b, rate)| format!("{} {rate}x", b.name()));
@@ -56,7 +56,8 @@ pub(super) fn facts(s: &State, key: &str) -> Vec<(String, String)> {
     if ready.is_empty() {
         ready = "None".into();
     }
-    vec![("Generating now".into(), running), ("Ready now".into(), ready)]
+    let problem = live.running.is_none() && report(s, key).blocked;
+    Some(Status { text: format!("Generating now: {running}. Ready: {ready}."), problem })
 }
 
 /// Auto with the generator it resolves to in this session.
@@ -71,7 +72,7 @@ pub(super) fn is_auto(s: &State, opt: &Opt) -> bool {
 
 fn saved(s: &State, opt: &Opt) -> Option<f64> {
     let pick = s.menu.shown_index(Item::Option(opt.def.key)).or(opt.wanted);
-    opt.env.as_ref().map(|e| e.1).or_else(|| pick.map(|i| opt.def.choices[i].value))
+    pick.map(|i| opt.def.choices[i].value).or_else(|| opt.env.as_ref().map(|e| e.1))
 }
 
 fn choice(s: &State) -> Option<Choice> {
@@ -152,7 +153,7 @@ fn limit(live: &Live, c: Choice) -> Report {
         return Report::default();
     }
     let why = match (backend, live.dlss_stack) {
-        (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
+        (Backend::Fsr | Backend::Mvfg, _) => format!("{} supports up to {most}x.", backend.name()),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
@@ -224,7 +225,7 @@ mod tests {
     const FOUR: Cap = Cap { most: 4, known: true };
 
     fn session(dlss: Result<Cap, Blocked>, fsr: Result<Cap, Blocked>, xess: Result<Cap, Blocked>) -> Live {
-        let generators = [dlss, fsr, xess];
+        let generators = [dlss, fsr, xess, Err(Blocked::NoUpscaler)];
         let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter()
             .find(|&b| generators[b as usize].is_ok());
         Live { generators, auto, upscaling: true, ..Live::default() }

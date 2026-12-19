@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use larp_overlay::settings::{Row, Target};
+use larp_overlay::settings::Target;
 use larp_overlay::{Notice, PerfView, Point, SettingsView, Theme};
 use super::copy::{self, Output, Pool, Prepared};
 use super::fit::{self, Room};
@@ -184,9 +184,9 @@ impl Job {
         let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
         let theme = &theme.for_opacity(self.output.opacity);
         let picture = match &*self.scene {
-            Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
-            Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
-            Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
+            Scene::Settings(view) => view.draw(theme, fit.scale, self.output.opacity),
+            Scene::Perf(view) => view.draw(theme, fit.scale, self.output.opacity),
+            Scene::Notice(view) => view.draw(theme, fit.scale, fit.most, self.output.opacity),
         };
         copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
     }
@@ -228,26 +228,10 @@ pub fn show_settings(view: SettingsView) {
     Place::Middle.show(Scene::Settings(view));
 }
 
-/// A drag can retain the transform from its press even as F10 resizes.
-#[derive(Clone, Copy)]
-pub struct SettingsTransform {
-    size: (u32, u32),
-    fit: fit::Fit,
-}
-
-impl SettingsTransform {
-    pub fn point(self, cursor: [f32; 2]) -> Point {
-        self.fit.point(self.size, cursor)
-    }
-}
-
-pub fn settings_transform() -> Option<SettingsTransform> {
-    let output = Place::Middle.slot().as_ref()?.presented.as_ref()?.output;
-    Some(SettingsTransform { size: output.size, fit: fit::settings(output.size, output.percent)? })
-}
-
+/// A place in the window (parts of its width and height) in the design of the F10 on screen.
 pub fn settings_point(cursor: [f32; 2]) -> Option<Point> {
-    Some(settings_transform()?.point(cursor))
+    let output = Place::Middle.slot().as_ref()?.presented.as_ref()?.output;
+    Some(fit::settings(output.size, output.percent)?.point(output.size, cursor))
 }
 
 /// Whether the latest view has the same control at `point` as the picture on
@@ -274,17 +258,9 @@ fn same_target(old: &SettingsView, new: &SettingsView, point: Point) -> bool {
     if target != new.target(point) {
         return false;
     }
-    // A setting can appear or disappear without changing the number of
-    // rows. Reset can also move to another selection at the same position.
-    let row = match target {
-        Some(Target::Reset) if old.selected == new.selected => old.selected,
-        Some(Target::Reset) => return false,
-        Some(Target::Row(i) | Target::Previous(i) | Target::Next(i) | Target::Switch(i)
-            | Target::Slider(i, _) | Target::Press(i)) => i,
-        _ => return true,
-    };
-    matches!((old.rows.get(row), new.rows.get(row)),
-        (Some(Row::Setting(a)), Some(Row::Setting(b))) if a.label == b.label)
+    // A setting can appear or disappear without changing the number of rows.
+    let Some(Target::Row(i) | Target::Previous(i) | Target::Next(i) | Target::Press(i)) = target else { return true };
+    old.rows.get(i).map(|r| &r.label) == new.rows.get(i).map(|r| &r.label)
 }
 
 pub fn hide() {
@@ -337,12 +313,11 @@ mod tests {
     fn points_follow_the_last_recorded_picture_and_notice_replaced_controls() {
         use larp_overlay::settings::{Control, Setting};
         let mut view = SettingsView {
-            version: String::new(), tabs: vec!["Graphics".into(), "Display".into()], tab: 0,
-            limiter: None, fps: None, vram: None, selected: 0, scroll: 0.0,
-            rows: vec![Row::Setting(Setting {
-                label: "Shadows".into(), control: Control::Switch(false), changed: false, tag: None,
-            })],
-            info: Default::default(), status: None, hints: vec![], hover: None,
+            tabs: vec!["Picture".into(), "Untested".into()],
+            rows: vec![Setting {
+                label: "Shadows".into(), value: "off".into(), control: Control::Step, when: Default::default(),
+            }],
+            ..Default::default()
         };
         let output = Output {
             size: (1901, 1067), percent: 85, opacity: 80, position: PanelPosition::TopLeft,
@@ -361,17 +336,15 @@ mod tests {
             let slot = guard.as_mut().unwrap();
             slot.presented = slot.request(output, Room::default());
         }
-        let press = settings_transform().unwrap();
         let p = settings_point(cursor(at)).unwrap();
         assert_eq!(view.target(p), Some(Target::Row(0)));
-        view.hover = Some(Target::Row(0));
+        view.about = "Changed".into();
         show_settings(view.clone());
         assert!(settings_point_is_current(p));
-        let Row::Setting(row) = &mut view.rows[0] else { unreachable!() };
-        row.label = "Reflections".into();
+        view.rows[0].label = "Reflections".into();
         show_settings(view);
         assert!(!settings_point_is_current(p));
-        assert_eq!(settings_point(cursor(at)), Some(p), "a drag or the wheel goes on");
+        assert_eq!(settings_point(cursor(at)), Some(p), "the wheel goes on");
         let resized = {
             let mut guard = Place::Middle.slot();
             let slot = guard.as_mut().unwrap();
@@ -381,7 +354,6 @@ mod tests {
         assert_eq!(settings_point(cursor(at)), Some(p));
         resized.presented();
         assert_ne!(settings_point(cursor(at)), Some(p));
-        assert_eq!(press.point(cursor(at)), p, "the original track stays captured");
         hide();
         assert!(settings_point(cursor(at)).is_none());
         assert!(!settings_point_is_current(p));

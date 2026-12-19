@@ -2155,6 +2155,32 @@ pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+/// The startup's queue has not moved for [`STUCK_AFTER`]: the menu's input is let go.
+static STUCK: AtomicBool = AtomicBool::new(false);
+const STUCK_AFTER: Duration = Duration::from_secs(120);
+
+pub(super) fn stuck() -> bool {
+    STUCK.load(Ordering::Relaxed)
+}
+
+/// Whether the queue, as `last` saw it, stands still for [`STUCK_AFTER`] at `now`.
+fn stands_still(last: &mut ((u64, u64), Instant), queue: (u64, u64), now: Instant) -> bool {
+    if last.0 != queue {
+        *last = (queue, now);
+    }
+    now.duration_since(last.1) >= STUCK_AFTER
+}
+
+#[test]
+fn only_a_queue_that_stands_still_for_long_lets_the_menu_go() {
+    let start = Instant::now();
+    let mut last = ((0, 0), start);
+    let mut at = |s: u64, queue| stands_still(&mut last, queue, start + Duration::from_secs(s));
+    assert!(!at(1, (100, 0)) && !at(120, (100, 0)) && at(121, (100, 0)));
+    // One more made, or one more queued, and it moves again.
+    assert!(!at(122, (99, 1)) && !at(241, (99, 1)) && !at(241, (100, 1)) && at(361, (100, 1)));
+}
+
 fn end_startup() {
     set_worker_phase(&HOLD, false);
     if let Some(observer) = super::PSO_OBSERVER.get() {
@@ -2526,6 +2552,7 @@ fn progress(baseline: ProgressCounts) {
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
         let mut stall = StallWatch::default();
+        let mut moved = ((0, 0), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2535,6 +2562,14 @@ fn progress(baseline: ProgressCounts) {
             // Advance even while hidden so one batch cannot label the next.
             let text = window.tick(ProgressCounts::sample(), waiting, of, LISTING.load(Ordering::Acquire));
             let hold = HOLD.load(Ordering::Relaxed);
+            let still = hold && waiting != 0 && stands_still(&mut moved, (waiting, finished), Instant::now());
+            if STUCK.swap(still, Ordering::Relaxed) != still && still {
+                tracing::warn!(waiting, "pipelines: the queue stands still, the menu's input is let go");
+            }
+            let text = ProgressText {
+                detail: if hold && !still { Some("The game's menu opens when this is done.") } else { text.detail },
+                ..text
+            };
             // Report once per stall, even with the banner hidden.
             stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
             if waiting == 0 {

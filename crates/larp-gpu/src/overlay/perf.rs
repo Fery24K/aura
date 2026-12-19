@@ -109,38 +109,6 @@ pub(super) fn gpu_busy() -> Option<f32> {
     Some(f32::from_bits(BUSY.load(Ordering::Relaxed))).filter(|b| !b.is_nan())
 }
 
-/// F10 samples on demand, even with F9 off. Count the game's frame starts,
-/// so frames added by the swap chain never inflate this rate.
-pub fn settings_stats() -> (Option<f32>, Option<larp_overlay::Vram>) {
-    use std::sync::Mutex;
-
-    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let fps = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        settings_fps(&mut last, Instant::now(), crate::frame::current())
-    };
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-    (fps, groups.map(|[local, _]| vram(local)))
-}
-
-fn settings_fps(last: &mut Option<(Instant, u64)>, now: Instant, frames: u64) -> Option<f32> {
-    let (at, count) = last.replace((now, frames))?;
-    let seconds = now.duration_since(at).as_secs_f32();
-    // Discard a stale sample after the menu was closed.
-    (seconds > 0.0 && seconds <= 2.0).then(|| frames.saturating_sub(count) as f32 / seconds)
-}
-
-#[test]
-fn settings_samples_only_the_intervals_while_open() {
-    let mut last = None;
-    let start = Instant::now();
-    let mut sample = |ms, count| settings_fps(&mut last, start + std::time::Duration::from_millis(ms), count);
-    assert_eq!(sample(0, 200), None);
-    assert_eq!(sample(500, 230), Some(60.0));
-    assert_eq!(sample(8000, 560), None);
-    assert_eq!(sample(8500, 580), Some(40.0));
-}
-
 fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
     larp_overlay::Vram {
         used,
@@ -150,44 +118,45 @@ fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
     }
 }
 
-/// Keep up to six entries, including all omitted bytes in one share.
-/// DXGI and the allocator are sampled separately, so either total can lead.
+/// A pool with less than this on the card has no row of its own.
+const ROW_LEAST: u64 = 64 << 20;
+
+/// The card's memory by the layer's pools, the free space of the layer's heaps and what no pool names
+/// (DXGI and the allocator are sampled apart, so either total can lead), largest first; the ones under
+/// [`ROW_LEAST`], whatever they are, in one at the end.
 fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool> {
     use crate::hostmem::{Place, Pool};
 
-    const LIMIT: usize = 6;
-    const MIN_BYTES: u64 = (1u64 << 30).div_ceil(10);
-    let mut other = used.max(account.total(Place::Card));
-    let mut entries = Vec::with_capacity(LIMIT);
-    for (pool, bytes) in account.largest(Place::Card) {
-        if bytes < MIN_BYTES || entries.len() == LIMIT {
-            break;
-        }
-        let name = match pool {
-            Pool::Streamed => "Streamed",
-            Pool::Textures => "Textures",
-            Pool::Geometry => "Geometry",
-            Pool::RayTracing => "Ray tracing",
-            Pool::Copies => "Copies",
-            Pool::Bind => "Bindings",
-            Pool::FrameGen => "Frame generation",
-            Pool::Sharpen => "Sharpening",
-            Pool::RayReconstruction => "Ray Reconstruction",
-            Pool::Upload => "Upload",
-            Pool::ReadBack => "Readback",
-            Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => continue,
-        };
-        entries.push(larp_overlay::Pool { name: name.into(), bytes });
-        other -= bytes;
+    let colour = |pool| match pool {
+        Pool::Streamed => 0xf97316,
+        Pool::Textures => 0xfbbf24,
+        Pool::Copies => 0x4ade80,
+        Pool::FedHeap => 0x38bdf8,
+        Pool::Geometry => 0xc084fc,
+        Pool::RayTracing => 0xf87171,
+        Pool::Bind => 0x2dd4bf,
+        Pool::FrameGen => 0xf472b6,
+        Pool::Sharpen => 0x86efac,
+        Pool::RayReconstruction => 0x818cf8,
+        Pool::Upload => 0xa3e635,
+        Pool::ReadBack => 0xd6b28a,
+        Pool::Diagnostics => 0xa89f96,
+        Pool::AliasPool => 0xfde047,
+    };
+    let part = |name: &str, colour, bytes| larp_overlay::Pool {
+        name: name.into(), colour: larp_overlay::Rgb::hex(colour), bytes,
+    };
+    let mut parts: Vec<_> =
+        account.largest(Place::Card).into_iter().map(|(p, bytes)| part(p.name(), colour(p), bytes)).collect();
+    parts.push(part("heaps' free space", 0x64748b, account.free[Place::Card as usize]));
+    parts.push(part("named by no pool", 0x94a3b8, used.saturating_sub(account.total(Place::Card))));
+    parts.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+    let small = parts.iter().map(|p| p.bytes).filter(|&b| b < ROW_LEAST).sum();
+    parts.retain(|p| p.bytes >= ROW_LEAST);
+    if small > 0 {
+        parts.push(part("the smaller ones", 0x475569, small));
     }
-    if other > 0 {
-        if entries.len() == LIMIT {
-            other += entries.pop().unwrap().bytes;
-        }
-        let at = entries.partition_point(|p| p.bytes >= other);
-        entries.insert(at, larp_overlay::Pool { name: "Other".into(), bytes: other });
-    }
-    entries
+    parts
 }
 
 /// Thread IDs and kernel + user times from a Windows x64 SystemProcessInformation snapshot.
@@ -687,22 +656,21 @@ mod sampler {
         }
 
         fn view(&self) -> PerfView {
-            self.view_with(FrameGen::now(), advisor::latest())
+            self.view_with(FrameGen::now())
         }
 
-        fn view_with(&self, fg: FrameGen, diagnosis: Option<advisor::Diagnosis>) -> PerfView {
+        fn view_with(&self, fg: FrameGen) -> PerfView {
             let full = Size::of(self.toggles) == Size::Full;
             let rate = self.rate();
             PerfView {
                 // AURA: the PC's date and time, to see when a moment was against the log's lines.
-                version: local_now(),
+                clock: local_now(),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
-                limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
                 full: full.then(|| Box::new(self.full())),
             }
         }
@@ -715,7 +683,6 @@ mod sampler {
                 copied_mb: copied.is_finite().then_some(copied),
                 cpu: super::cpu_percent(),
                 ram: crate::host::private_resident(),
-                ram_total: physical_ram(),
                 vram: groups.map(|[local, _]| super::vram(local)),
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
@@ -733,13 +700,6 @@ mod sampler {
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
         )
-    }
-
-    fn physical_ram() -> u64 {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        // SAFETY: status is writable and its length is set for this query.
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.ullTotalPhys } else { 0 }
     }
 
     fn pipelines([made, loaded, making, waiting]: [u64; 4]) -> Pipelines {
@@ -773,7 +733,6 @@ mod sampler {
         use crate::dlssfg::Generator;
         use crate::framewarp::{OverlayStats, WarpState};
         use crate::hostmem::{Account, POOLS, Pool};
-        use crate::overlay::advisor::{Diagnosis, VramFix};
         use larp_overlay::perf::Lows;
 
         #[test]
@@ -864,13 +823,13 @@ mod sampler {
                 let mut s = Sampler::new(size as u32, at);
                 s.minute.extend([10.0; 100]);
                 s.presents.push_back((at, 1000));
-                assert!(s.view_with(dlss, None).frame_generation.is_none());
+                assert!(s.view_with(dlss).frame_generation.is_none());
                 s.presents.push_back((at + Duration::from_secs(1), 1200));
-                let plain = s.view_with(off, None);
+                let plain = s.view_with(off);
                 assert!(plain.frame_generation.is_none());
-                assert!(s.view_with(FrameGen { each: 0, ..dlss }, None).frame_generation.is_none());
+                assert!(s.view_with(FrameGen { each: 0, ..dlss }).frame_generation.is_none());
                 for (fg, backend) in [(dlss, "DLSS"), (fsr, "FSR"), (FrameGen { each: 1, ..off }, "")] {
-                    let view = s.view_with(fg, None);
+                    let view = s.view_with(fg);
                     assert_eq!(view.lows, plain.lows);
                     assert_eq!(view.fps, Some(100.0));
                     assert_eq!(view.frame_generation, Some(FrameGeneration {
@@ -879,10 +838,10 @@ mod sampler {
                 }
                 // With 100 presents only XeSS's proxy still shows 200 pictures.
                 s.presents[1].1 = 1100;
-                let paused = s.view_with(dlss, None);
+                let paused = s.view_with(dlss);
                 assert_eq!(paused.lows, plain.lows);
                 assert!(paused.frame_generation.is_none());
-                assert_eq!(s.view_with(xess, None).frame_generation, Some(FrameGeneration {
+                assert_eq!(s.view_with(xess).frame_generation, Some(FrameGeneration {
                     backend: "XeSS".into(), fps: 200.0, ratio: 2.0,
                 }));
             }
@@ -899,51 +858,23 @@ mod sampler {
         }
 
         #[test]
-        fn compact_only_shows_memory_problems() {
-            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
-            let cap = Diagnosis::FrameCap { cap: 60 };
-            let fg = FrameGen::default();
-            assert!(s.view_with(fg, Some(cap)).limiter.is_none());
-            for memory in [
-                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
-                Diagnosis::LowMemory { left: 1 << 30, shared: false },
-            ] {
-                assert!(s.view_with(fg, Some(memory)).limiter.unwrap().urgent);
-            }
-            s.switch_session(Size::Full as u32);
-            assert_eq!(s.view_with(fg, Some(cap)).limiter, cap.limiter());
-            assert!(s.view_with(fg, Some(Diagnosis::Measuring)).limiter.is_none());
-        }
-
-        #[test]
         fn pools_include_heap_slack_unnamed_and_small_allocations_once() {
             let mb = 1 << 20;
-            let mut account = Account { pools: [[0; 2]; POOLS.len()], free: [50 * mb, 0], streamed_free: 20 * mb };
+            let mut account = Account { pools: [[0; 2]; POOLS.len()], free: [70 * mb, 0], streamed_free: 20 * mb };
             account.pools[Pool::Textures as usize] = [103 * mb, 0];
-            account.pools[Pool::Geometry as usize] = [102 * mb, 0];
+            account.pools[Pool::Geometry as usize] = [60 * mb, 0];
             account.pools[Pool::Streamed as usize] = [300 * mb, 0];
             account.pools[Pool::Upload as usize] = [0, 900 * mb];
             let parts = |used| super::super::pools(&account, used).into_iter()
                 .map(|p| (p.name, p.bytes / mb)).collect::<Vec<_>>();
-            assert_eq!(parts(600 * mb), [("Streamed".into(), 300), ("Other".into(), 197), ("Textures".into(), 103)]);
+            let named = account.total(crate::hostmem::Place::Card) / mb;
+            let at = |list: &[(String, u64)], name| list.iter().find(|p| p.0 == name).map(|p| p.1);
+            let full = parts((named + 200) * mb);
+            assert_eq!(full.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+                ["streamed textures", "named by no pool", "texture objects", "heaps' free space", "the smaller ones"]);
+            assert_eq!((at(&full, "named by no pool"), at(&full, "the smaller ones")), (Some(200), Some(60)));
             // DXGI can lag the live accounts.
-            assert_eq!(parts(0), [("Streamed".into(), 300), ("Other".into(), 152), ("Textures".into(), 103)]);
-        }
-
-        #[test]
-        fn overflow_goes_to_other_and_the_combined_share_is_sorted() {
-            let mut account = Account { pools: [[0; 2]; POOLS.len()], free: [0; 2], streamed_free: 0 };
-            for pool in [Pool::Streamed, Pool::Textures, Pool::Geometry, Pool::RayTracing, Pool::Copies, Pool::Bind] {
-                account.pools[pool as usize][0] = 1 << 30;
-            }
-            let six = super::super::pools(&account, 6 << 30);
-            assert_eq!(six.len(), 6);
-            assert!(six.iter().any(|p| p.name == "Bindings"));
-            account.pools[Pool::FedHeap as usize][0] = 1 << 30;
-            let grouped = super::super::pools(&account, 8 << 30);
-            assert_eq!(grouped.len(), 6);
-            assert_eq!(grouped[0], larp_overlay::Pool { name: "Other".into(), bytes: 3 << 30 });
-            assert_eq!(grouped.iter().map(|p| p.bytes).sum::<u64>(), 8 << 30);
+            assert_eq!(at(&parts(0), "named by no pool"), None);
         }
 
         #[test]
