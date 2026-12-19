@@ -128,7 +128,7 @@ extern "C" fn detach_all() {
         }
     };
     larp_core::logging::shutdown();
-    // (Ended while it writes, the log's thread would leave stderr locked for good.)
+    // TerminateThread would strand the stderr lock if the pipe is full.
     let logger = larp_core::logging::worker_thread_id().unwrap_or(0);
     end_other_threads(&[watchdog, logger]);
     for image in dlls.iter().chain(&exes) {

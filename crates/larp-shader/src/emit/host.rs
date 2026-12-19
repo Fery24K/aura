@@ -12,6 +12,27 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Borrowed inputs to one D3D12 creation call. The GPU layer can protect
+/// this call during offline checks without wrapping Rust code in SEH.
+pub enum PipelineDesc<'a> {
+    Compute(&'a ID3D12Device, &'a D3D12_COMPUTE_PIPELINE_STATE_DESC),
+    Graphics(&'a ID3D12Device, &'a D3D12_GRAPHICS_PIPELINE_STATE_DESC),
+    Stream(&'a ID3D12Device2, &'a D3D12_PIPELINE_STATE_STREAM_DESC),
+}
+
+/// # Safety
+/// All pointers in the descriptor must be valid for the D3D12 call.
+pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the caller keeps the referenced data alive.
+    unsafe {
+        match desc {
+            PipelineDesc::Compute(device, d) => device.CreateComputePipelineState(d),
+            PipelineDesc::Graphics(device, d) => device.CreateGraphicsPipelineState(d),
+            PipelineDesc::Stream(device, d) => device.CreatePipelineState(d),
+        }
+    }
+}
+
 /// A host device for the checks. One is shared by every thread of a batch
 /// (`larp` `translate`): `ID3D12Device` is `Send` and `Sync` in the
 /// `windows` crate and D3D12 devices are free-threaded, pipeline and root
@@ -21,6 +42,7 @@ use crate::dxbc::{Container, FourCC};
 /// refused at once can carry each other's messages, or none.
 pub struct Host {
     pub device: ID3D12Device,
+    create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
 }
 
 /// What the stage declares that a pipeline must match.
@@ -69,6 +91,16 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// # Safety
+    /// `create` must accept any valid descriptor for the supplied device
+    /// and must finish using its borrowed data before returning.
+    pub unsafe fn with_creator(
+        device: ID3D12Device,
+        create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Self {
+        Self { device, create }
+    }
+
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
@@ -123,7 +155,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host { device, create: create_pipeline })
         }
     }
 
@@ -172,22 +204,168 @@ impl Host {
             .collect();
         views.sort_unstable();
         views.dedup();
+        let mut table_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         for (slot, kind) in views {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: match kind {
-                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
-                },
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            let tabled = (kind == 1 && slot == super::SLOT_TABLES) || (kind == 2 && slot < 64);
+            if tabled {
+                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: if kind == 2 {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                     },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: super::ROOT_CBV_SPACE,
+                    Flags: if kind == 2 {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    },
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            } else {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: match kind {
+                        1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    },
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: super::ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+        }
+        for &(s, vis) in stages {
+            let (own_tables, bundled) = s.table_srv_split();
+            for &(t_reg, _, _, encoded_shape) in own_tables {
+                let base_shape = encoded_shape & 0x7F;
+                let range_flags = if base_shape == 10 || base_shape == 11 {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(t_reg),
+                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: range_flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+            if let Some((first_reg, count)) = s.bundle_range() {
+                let has_buf = bundled.iter().any(|e| matches!(e.3 & 0x7F, 10 | 11));
+                let range_flags = if has_buf {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(first_reg),
+                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: range_flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+            for &(s_reg, _, _, count) in &s.promoted_samplers {
+                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(s_reg),
+                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+            if !s.promoted_table_uavs.is_empty() {
+                let first_u = s.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
+                let last_u = s.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
+                let count = u32::from(last_u - first_u) + 1;
+                let has_buf = s
+                    .promoted_table_uavs
+                    .iter()
+                    .any(|e| matches!(e.3 & 0x3F, 10 | 11));
+                let flags = if has_buf {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                table_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: count,
+                    BaseShaderRegister: u32::from(first_u),
+                    RegisterSpace: super::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**table_ranges.last().expect("pushed");
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
@@ -266,7 +444,8 @@ impl Host {
         };
         let _zone = larp_tracy::zone!("pipeline: create (compute)");
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
+        unsafe { (self.create)(PipelineDesc::Compute(&self.device, &desc)) }
+            .map_err(|e| self.explained(e))
     }
 
     /// The error with the debug layer's messages since the last call, if
@@ -385,7 +564,7 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
-        let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
+        let pso = unsafe { (self.create)(PipelineDesc::Graphics(&self.device, &desc)) };
         pso.map_err(err)
     }
 
@@ -497,7 +676,7 @@ impl Host {
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         let _zone = larp_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { (self.create)(PipelineDesc::Stream(&device, &desc)) }.map_err(err)
     }
 }
 
@@ -597,5 +776,13 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     }
 }

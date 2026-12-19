@@ -2,6 +2,197 @@ use std::collections::VecDeque;
 
 use super::*;
 
+// Synthetic streams and GDK BCPackDecompress results from @wish131400
+// (larpcity/larp#1855), via @SergeAx in skuza-oss/vodka#470, GPL-3.0-or-later.
+// https://github.com/SergeAx/vodka/blob/f099b08011fc508d6c58969e36fb8616b28046ce/crates/larp-formats/src/bcpack.rs#L50-L62
+fn check_gdk_block(bc: u8, packed: &[u8; 72], expected: [u8; 8]) {
+    let fast = crate::bcpack::Tables::parse_with(BUILTIN, false).unwrap();
+    let mut out = [0x71; 8];
+    for cut in 0..packed.len() {
+        assert!(crate::bcpack::decode(bc, &packed[..cut], &mut out, &fast).is_err());
+        assert_eq!(out, [0x71; 8]);
+    }
+    crate::bcpack::decode(bc, packed, &mut out, &fast).unwrap();
+    assert_eq!(out, expected);
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let mut scalar = [0x11; 8];
+    let mut dispatched = [0xee; 8];
+    let scalar = decode_impl(bc, packed, &mut scalar, &t, false).map(|()| scalar);
+    let dispatched = decode(bc, packed, &mut dispatched, &t).map(|()| dispatched);
+    assert_eq!((scalar, dispatched), (Ok(expected), Ok(expected)), "BC{bc}");
+    for simd in [false, true] {
+        for cut in 0..packed.len() {
+            let mut dst = [0x71; 8];
+            assert!(decode_impl(bc, &packed[..cut], &mut dst, &t, simd).is_err());
+            assert_eq!(dst, [0x71; 8]);
+        }
+        let mut padded = packed.to_vec();
+        padded.extend([0xff; 12]);
+        let mut dst = [0x71; 8];
+        decode_impl(bc, &padded, &mut dst, &t, simd).unwrap();
+        assert_eq!(dst, expected);
+    }
+}
+
+#[test]
+fn final_symbols_drain_declared_payload_before_retiring() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // The first eight lanes reach state 256 at their last symbol. Each
+    // additional declared zero shifts that state by eight. Unlike synthetic
+    // interleaving, this fixture does not ask the decoder which byte is next.
+    let stream = |declared: u8, zeros: usize| {
+        let mut src = Vec::new();
+        for b in [0x1f, 3 + declared, 1, 0, 0xff, 0xfe] {
+            src.extend([b; 8]);
+        }
+        src.resize(src.len() + 8 * zeros, 0);
+        for b in [0x1f, 3, 1, 0, 0xff, 0xfe] {
+            src.extend([b; 4]);
+        }
+        src
+    };
+    for simd in [false, true] {
+        for zeros in 0..=2 {
+            let src = stream(zeros, usize::from(zeros));
+            let mut dst = [0x71; 8];
+            decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+            assert_eq!(dst, [0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f]);
+        }
+        let mut illegal = stream(1, 1);
+        illegal[48] = 1; // 65,537 instead of 65,536.
+        for src in [stream(2, 1), stream(3, 3), illegal] {
+            let mut dst = [0x71; 8];
+            assert!(decode_impl(1, &src, &mut dst, &t, simd).is_err());
+            assert_eq!(dst, [0x71; 8]);
+        }
+    }
+}
+
+#[test]
+fn split_refills_allow_the_other_lanes_to_read_their_headers() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let payload = [1, 0, 0xff, 0xfe];
+    // Fixed byte order checked against the clocked fast-bcpack 0.2.0
+    // reference. The four later lanes receive their headers while the
+    // first eight drain a short refill, before the next length byte.
+    for cut in 1..=3 {
+        let mut src = Vec::new();
+        let mut emit = |bytes: &[u8], lanes| {
+            for &byte in bytes {
+                src.extend(std::iter::repeat_n(byte, lanes));
+            }
+        };
+        emit(&[0x0f, cut - 1], 8);
+        emit(&payload[..usize::from(cut)], 8);
+        emit(&[0x1f], 4);
+        emit(&[0x1f, 3 - cut], 8);
+        emit(&payload[usize::from(cut)..], 8);
+        emit(&[3, 1, 0, 0xff, 0xfe], 4);
+        for simd in [false, true] {
+            let mut dst = [0x71; 8];
+            decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+            assert_eq!(dst, [0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f]);
+        }
+    }
+}
+
+#[test]
+fn sixteen_lanes_drain_after_a_pending_second_symbol() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let (_, widths, per) = bc_params(7);
+    // Exercise the lane scheduler independently of BC7 control decoding.
+    // The first group has its second symbol pending while the other group
+    // still needs its first. Both have two declared zero bytes to drain.
+    let mut src = Vec::new();
+    for b in [
+        0x1f, 3, 1, 0, 0xff, 0xfe, 0x1f, 0x1f, 5, 1, 0, 0xff, 0xfe, 3, 1, 0, 0xff, 0xfe, 0, 0,
+        0x1f, 5, 1, 0, 0xff, 0xfe, 0, 0,
+    ] {
+        src.extend([b; 8]);
+    }
+    let expected: Vec<_> = widths
+        .iter()
+        .flat_map(|&w| [((2u16 << w) - 2) as u8; 2])
+        .collect();
+    let check = |data: &[u8], valid| {
+        let mut bytes = data.iter().copied();
+        let mut scalar = vec![0; expected.len()];
+        let mut dispatched = scalar.clone();
+        assert_eq!(
+            lanes(&t, widths, per, 1, |_| bytes.next(), &mut scalar).is_ok(),
+            valid
+        );
+        assert_eq!(
+            lanes_decode(&t, widths, per, 1, data, &mut dispatched).is_ok(),
+            valid
+        );
+        if valid {
+            assert_eq!(scalar, expected);
+            assert_eq!(dispatched, expected);
+        }
+    };
+    check(&src, true);
+    check(&src[..src.len() - 1], false);
+    for i in (144..160).chain(208..224) {
+        src[i] = 1;
+        check(&src, false);
+        src[i] = 0;
+    }
+}
+
+#[test]
+fn short_reset_refill_drains_before_the_next_block() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // Keep one of the two legal trailing zeroes in the first eight
+    // fragments. Their reset must not steal the remaining four headers.
+    let mut src = Vec::new();
+    for b in [0x1f, 4, 1, 0, 0xff, 0xfe, 0] {
+        src.extend([b; 8]);
+    }
+    src.extend([0x1f; 4]);
+    for b in [0x1f, 3, 1, 0, 0xff, 0xfe] {
+        src.extend([b; 8]);
+    }
+    for b in [3, 1, 0, 0xff, 0xfe, 0x1f, 3, 1, 0, 0xff, 0xfe] {
+        src.extend([b; 4]);
+    }
+    for simd in [false, true] {
+        let mut dst = [0x71; 16];
+        decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+        assert_eq!(
+            dst,
+            [
+                0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f, 0x9b, 0xf7, 0x77, 0xd6, 0x8d, 0x51,
+                0x89, 0x7f,
+            ]
+        );
+    }
+}
+
+#[test]
+fn bc1_matches_gdk_single_block() {
+    let packed = [
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x01, 0x01, 0x20, 0x40, 0x20, 0x20, 0x40, 0x20, 0x01, 0x01, 0x04, 0x10, 0x04, 0x04,
+        0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x05, 0x11, 0x05,
+        0x05, 0x11, 0x05, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02,
+    ];
+    check_gdk_block(1, &packed, [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+}
+
+#[test]
+fn bc4_matches_gdk_single_block() {
+    let packed = [
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x01, 0x01, 0x01, 0x01, 0x40, 0x40, 0x40, 0x40, 0x01, 0x01, 0x01, 0x01, 0x10, 0x10,
+        0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x11,
+        0x11, 0x11, 0x11, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x40, 0x40, 0x40, 0x40,
+        0x10, 0x10, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11,
+    ];
+    check_gdk_block(4, &packed, [0x80, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24]);
+}
+
 /// The BC7 dictionary as the console's decoder reads it: the word after
 /// the widths is pixel 0's index (the widths again in all entries but the
 /// first), so set 1 holds only the spilled 32nd word. The old reading
@@ -112,7 +303,12 @@ fn encode_fragment(
     assert!(!syms.is_empty());
     let (f_last, _) = sym_freq_slot(t, model, *syms.last().unwrap());
     assert!(f_last >= 1);
-    let mut x = f_last << 8;
+    // Start with a legal terminal state. Only the last symbol's zero
+    // renormalization bytes may be omitted from the payload.
+    let mut x = LOW;
+    while u64::from(x) >= u64::from(f_last) << 16 {
+        x >>= 8;
+    }
     let mut rev = Vec::with_capacity(syms.len() + 4);
     for &sym in syms.iter().rev() {
         let (f, slot_base) = sym_freq_slot(t, model, sym);
@@ -173,6 +369,7 @@ fn interleave_lanes(
         &mut check,
     )
     .expect("synthetic stream must schedule cleanly");
+    assert!(lane_bytes.iter().all(VecDeque::is_empty));
     if let Some(expected) = expected {
         assert_eq!(check, expected);
     }
@@ -243,19 +440,16 @@ fn build_stream(
         }
     }
 
-    // Encode each lane into fragments (with 1 trailing pad symbol so lanes that
-    // finish early wait quietly instead of requesting bytes past EOF).
+    // Encode exactly the symbols the destination requests.
     let total_syms = blocks * per;
     let mut lane_bytes = Vec::with_capacity(n_lanes);
     for j in 0..n_lanes {
-        let mut syms = Vec::with_capacity(total_syms + 1);
+        let mut syms = Vec::with_capacity(total_syms);
         for blk in 0..blocks {
             for p in 0..per {
                 syms.push(expected_records[blk * stride + j * per + p]);
             }
         }
-        syms.push(0);
-
         let mut stream = Vec::new();
         if realistic {
             let max_s = syms.iter().copied().max().unwrap_or(0);
@@ -357,6 +551,7 @@ fn verify_all_backends_lanes(
 #[test]
 fn simd_matches_scalar_all_bc_formats() {
     let t = Tables::builtin().unwrap();
+    let fast = crate::bcpack::Tables::builtin().unwrap();
     for &bc in &[1u8, 3, 4, 5, 6, 7] {
         let (block_sz, widths, per) = bc_params(bc);
         for &blocks in &[1usize, 2, 3, 7, 15, 16, 17, 64, 255, 256, 257, 1024] {
@@ -382,7 +577,12 @@ fn simd_matches_scalar_all_bc_formats() {
                     dst_simd, dst_ref,
                     "BC{bc} blocks={blocks} full decode mismatch"
                 );
-                assert_eq!(expected.len(), blocks * widths.len() * per);
+                let mut actual = vec![0xa5; dst_ref.len()];
+                crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+                assert_eq!(actual, dst_ref, "BC{bc} blocks={blocks} fast vs scalar");
+                let mut replay = vec![0; expected.len()];
+                lanes_decode(&t, widths, per, blocks, &src, &mut replay).unwrap();
+                assert_eq!(replay, expected);
             }
         }
         let (src, _) = build_stream(&t, bc, 2048, 0xCAFE_BABE + u64::from(bc), 4096, true);
@@ -392,6 +592,9 @@ fn simd_matches_scalar_all_bc_formats() {
         decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
         decode(bc, &src, &mut dst_simd, &t).unwrap();
         assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
+        let mut actual = vec![0xa5; dst_ref.len()];
+        crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+        assert_eq!(actual, dst_ref, "BC{bc} realistic fast vs scalar");
     }
 }
 
@@ -417,8 +620,10 @@ fn simd_matches_scalar_tail_and_truncation() {
             );
         }
 
-        // Every truncated prefix 0..src.len() must agree on Ok/Err and bytes.
+        // Every truncated prefix must fail, even when both backends agree.
+        let mut replay = vec![0; blocks * widths.len() * per];
         for cut in 0..src.len() {
+            assert!(lanes_decode(&t, widths, per, blocks, &src[..cut], &mut replay).is_err());
             verify_all_backends_lanes(
                 &t,
                 widths,
@@ -446,10 +651,9 @@ fn simd_matches_scalar_renorm_and_fragment_edge_cases() {
         for j in 0..n_lanes {
             let shape = (11 + (j % 5)) as u8;
             let max_sym = 1usize << (widths[j] + 1);
-            let mut syms: Vec<u8> = (0..total)
+            let syms: Vec<u8> = (0..total)
                 .map(|k| ((k * 7 + j * 13) % max_sym) as u8)
                 .collect();
-            syms.push(0);
             let mut stream = Vec::new();
             let mut off = 0;
             let mut step = 1usize;
@@ -534,13 +738,40 @@ fn simd_matches_scalar_renorm_and_fragment_edge_cases() {
     // 3. Long fragment (> 256 payload bytes) with reset=false carried into a second fragment.
     {
         let (_, widths, per) = bc_params(7);
-        let blocks = 400;
-        let (src, _) = build_stream(&t, 7, blocks, 0x4242, 400, false);
-        let mut mutated = src.clone();
-        for b in mutated.iter_mut().take(16) {
-            *b &= !0x10;
+        let blocks = 512;
+        let mut queued = Vec::new();
+        let mut expected = vec![0; blocks * widths.len() * per];
+        for (j, &width) in widths.iter().enumerate() {
+            let syms: Vec<_> = (0..blocks * per)
+                .map(|i| ((i + j) % (1 << (width + 1))) as u8)
+                .collect();
+            for (rec, pair) in expected
+                .chunks_exact_mut(widths.len() * per)
+                .zip(syms.chunks_exact(per))
+            {
+                rec[j * per..(j + 1) * per].copy_from_slice(pair);
+            }
+            // Split the encoded bytes of one valid fragment, leaving
+            // the first header unflushed and the symbol stream intact.
+            let f = encode_fragment(&t, width, 0, 7, true, &syms);
+            assert_ne!(f[0] & 0x20, 0);
+            let (first, tail) = f[3..].split_at(257);
+            let mut bytes = vec![0x27, 0, 0];
+            bytes.extend_from_slice(first);
+            if tail.len() > 256 {
+                bytes.push(0x37);
+                bytes.extend_from_slice(&((tail.len() - 257) as u16).to_le_bytes());
+            } else {
+                bytes.extend([0x17, (tail.len() - 1) as u8]);
+            }
+            bytes.extend_from_slice(tail);
+            queued.push(bytes.into());
         }
-        verify_all_backends_lanes(&t, widths, per, blocks, &mutated, "BC7 long+no-reset");
+        let src = interleave_lanes(&t, widths, per, blocks, queued, Some(&expected));
+        let mut records = vec![0; expected.len()];
+        lanes_decode(&t, widths, per, blocks, &src, &mut records).unwrap();
+        assert_eq!(records, expected);
+        verify_all_backends_lanes(&t, widths, per, blocks, &src, "BC7 long+no-reset");
     }
 
     // 4. Custom synthetic Tables with freq[m][0] == 1 and freq[m][b] == 1.
@@ -711,6 +942,317 @@ fn bcpack_throughput_compare() {
                 simd_full_mbs,
                 simd_full_mbs / sc_full_mbs,
             );
+        }
+    }
+}
+
+#[test]
+fn decode_refuses_bad_arguments() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let mut dst = [0u8; 32];
+    for bc in [0, 2, 8, 255] {
+        assert_eq!(
+            decode(bc, &[0; 64], &mut dst, &t),
+            Err(Error("unsupported BC format"))
+        );
+    }
+    let whole = Error("destination is not a whole number of blocks");
+    for bc in [1, 3, 4, 5, 6, 7] {
+        let (block, ..) = bc_params(bc);
+        assert_eq!(decode(bc, &[0; 64], &mut [], &t), Err(whole));
+        assert_eq!(decode(bc, &[0; 64], &mut dst[..block - 1], &t), Err(whole));
+        assert_eq!(decode(bc, &[0; 64], &mut dst[..block + 1], &t), Err(whole));
+        for simd in [false, true] {
+            assert_eq!(
+                decode_impl(bc, &[], &mut dst[..block], &t, simd),
+                Err(Error("the stream ends early or is corrupt"))
+            );
+        }
+    }
+}
+
+#[test]
+fn tables_refuse_files_that_are_not_tables() {
+    assert_eq!(BUILTIN.len(), TABLES_SIZE);
+    for len in [0, 1, TABLES_SIZE - 1, TABLES_SIZE + 1] {
+        let bytes = vec![0u8; len];
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("table file has the wrong size"))
+        );
+    }
+    // Model `m`'s bucket `b` is the u16 at `(m * 9 + b) * 2`.
+    let freq_at = |m: usize, b: usize| (m * BUCKETS + b) * 2;
+    for (m, b) in [(0, 0), (0, 1), (127, 8), (64, 3)] {
+        let mut bytes = BUILTIN.to_vec();
+        bytes[freq_at(m, b)..][..2].fill(0);
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("a model has an empty bucket")),
+            "model {m} bucket {b}"
+        );
+        let mut bytes = BUILTIN.to_vec();
+        let f = u16::from_le_bytes([bytes[freq_at(m, b)], bytes[freq_at(m, b) + 1]]);
+        let other = if f == u16::MAX { f - 1 } else { f + 1 };
+        bytes[freq_at(m, b)..][..2].copy_from_slice(&other.to_le_bytes());
+        assert_eq!(
+            Tables::parse_with(&bytes, false).err(),
+            Some(Error("a model does not tile 65536")),
+            "model {m} bucket {b}"
+        );
+    }
+    // Buckets past a model's alphabet are not read: model 0 has two.
+    let mut bytes = BUILTIN.to_vec();
+    bytes[freq_at(0, 2)..freq_at(1, 0)].fill(0xa5);
+    assert!(Tables::parse_with(&bytes, false).is_ok());
+}
+
+/// The window table and the reciprocals against their definitions: a slot's
+/// bucket is the last that starts at or below it, and the offset inside the
+/// bucket divides exactly.
+#[test]
+fn slot_lookup_matches_a_linear_search_and_a_division() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    for m in 0..MODELS {
+        let used = m / 16 + 2;
+        assert_eq!(t.start[m][0], 0);
+        assert!(t.start[m][used..].iter().all(|&s| s == 1 << 16));
+        let edges = t.start[m][1..used].iter().flat_map(|&s| [s - 1, s]);
+        for slot in (0..1u32 << 16).step_by(61).chain(edges).chain([0xffff]) {
+            let b = bucket_of(&t, m as u8, slot);
+            let linear = (0..used).rfind(|&b| t.start[m][b] <= slot).unwrap();
+            assert_eq!(b, linear, "model {m} slot {slot}");
+            let offset = slot - t.start[m][b];
+            let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+            assert_eq!(q, offset / t.freq[m][b], "model {m} slot {slot}");
+            if b > 0 {
+                assert!(q < 1 << (b - 1), "model {m} slot {slot}");
+            }
+        }
+    }
+}
+
+#[test]
+fn references_reach_history_then_the_dictionary() {
+    // One symbol each: the endpoint reference is a zigzag step from the
+    // index reference, modulo 256.
+    assert_eq!(references(&[0, 0], false), (0, 0));
+    assert_eq!(references(&[0, 7], false), (7, 7));
+    assert_eq!(references(&[1, 7], false), (6, 7));
+    assert_eq!(references(&[2, 7], false), (8, 7));
+    assert_eq!(references(&[1, 0], false), (255, 0));
+    assert_eq!(references(&[2, 255], false), (0, 255));
+    // Two 4-bit symbols each, the first on the even bits.
+    assert_eq!(references(&[0, 0, 1, 0], true), (1, 1));
+    assert_eq!(references(&[0, 0, 0, 1], true), (2, 2));
+    assert_eq!(references(&[0, 0, 15, 15], true), (255, 255));
+    assert_eq!(references(&[1, 0, 3, 0], true), (4, 5));
+    assert_eq!(references(&[0, 1, 0xf3, 0xf0], true), (6, 5));
+    for (a, b) in (0..=255u8).zip((0..=255u8).cycle().skip(77)) {
+        let naive = (0..4).fold(0, |acc, k| {
+            acc | (a >> k & 1) << (2 * k) | (b >> k & 1) << (2 * k + 1)
+        });
+        assert_eq!(interleave(a, b), naive, "{a} {b}");
+    }
+
+    let history: Vec<usize> = (1000..1000 + HISTORY).collect();
+    let dictionary: Vec<usize> = (2000..2000 + DICTIONARY).collect();
+    let zero = 0;
+    let at = |i, r| *pick(i, r, &history, &dictionary, &zero);
+    assert_eq!(at(0, 0), 0);
+    assert_eq!(at(700, 0), 0);
+    // Block 0 has only the dictionary; block 3 three blocks of history.
+    assert_eq!(at(0, 1), 2000);
+    assert_eq!(at(0, 255), 2254);
+    assert_eq!(at(3, 3), 1000);
+    assert_eq!(at(3, 1), 1002);
+    assert_eq!(at(3, 4), 2000);
+    assert_eq!(at(3, 255), 2251);
+    assert_eq!(at(254, 255), 2000);
+    assert_eq!(at(255, 255), 1000);
+    // The history is a ring of the last 256 blocks.
+    assert_eq!(at(256, 1), 1255);
+    assert_eq!(at(256, 255), 1001);
+    assert_eq!(at(1000, 232), 1000);
+}
+
+#[test]
+fn residuals_unfold_as_zigzag() {
+    assert_eq!([0, 1, 2, 3, 4, 31].map(|v| zz(v, 5)), [0, 31, 1, 30, 2, 16]);
+    assert_eq!([0, 1, 2, 63].map(|v| zz(v, 6)), [0, 63, 1, 32]);
+    assert_eq!([0, 1, 2, 254, 255].map(|v| zz(v, 8)), [0, 255, 1, 127, 128]);
+    // Even bits 0b0011 (zigzag 3 = -2), odd bits 0b0100 (zigzag 4 = 2).
+    assert_eq!(nibbles(0b0010_0101, false), [-2, 2]);
+    assert_eq!(nibbles(0b0010_0101, true), [2, -2]);
+    assert_eq!(nibbles(0, false), [0, 0]);
+    assert_eq!(nibbles(0xff, false), [-8, -8]);
+    assert_eq!(nibbles(0x55, false), [-8, 0]);
+    assert_eq!(nibbles(0x02, true), [-1, 0]);
+}
+
+#[test]
+fn index_sums_wrap_at_their_width_and_rescale_the_reference() {
+    assert_eq!(add_index(1, 3, 2, 3), 3);
+    assert_eq!(add_index(3, 3, 3, 3), -2);
+    assert_eq!(add_index(-4, 3, -1, 3), 3);
+    assert_eq!(add_index(7, 4, 1, 4), -8);
+    // A 2-bit reference under a 3-bit index counts double, and the reverse
+    // loses its low bit.
+    assert_eq!(add_index(0, 3, 1, 2), 2);
+    assert_eq!(add_index(1, 3, -1, 2), -1);
+    assert_eq!(add_index(0, 2, 3, 3), 1);
+    assert_eq!(add_index(0, 2, -4, 3), -2);
+    // No reference, or one whose width is no width; no index at all.
+    assert_eq!(add_index(-3, 4, 5, 0), -3);
+    assert_eq!(add_index(2, 4, 5, 17), 2);
+    assert_eq!(add_index(5, 0, 5, 4), 0);
+}
+
+#[test]
+fn block_writer_fills_from_the_low_bit() {
+    let mut w = Bits::default();
+    w.put(0b1, 1);
+    w.put(0xff, 0);
+    w.put(0xffff_fff5, 4);
+    w.put(u64::MAX, 64);
+    assert_eq!((w.v, w.at), ((u128::from(u64::MAX) << 5) | 0b01011, 69));
+    w.put(0x2a5, 58);
+    w.put(1, 1);
+    // The block is full: what follows is dropped.
+    w.put(1, 1);
+    w.put(u64::MAX, 64);
+    assert_eq!(w.at, 193);
+    assert_eq!(
+        w.v,
+        1 << 127 | 0x2a5 << 69 | u128::from(u64::MAX) << 5 | 0b01011
+    );
+}
+
+#[test]
+fn bc7_precisions_follow_the_mode_the_p_bit_and_the_rotation() {
+    // Mode in bits 0-2, rotation in bits 3-4.
+    assert_eq!(bc7_precision(0), [5, 4, 4, 0]);
+    assert_eq!(bc7_precision(1), [7, 6, 6, 0]);
+    assert_eq!(bc7_precision(2), [5, 5, 5, 0]);
+    assert_eq!(bc7_precision(6), [8, 7, 7, 7]);
+    assert_eq!(bc7_precision(7), [6, 5, 5, 5]);
+    assert_eq!(bc7_precision(4), [5, 5, 5, 6]);
+    assert_eq!(bc7_precision(4 | 1 << 3), [6, 5, 5, 5]);
+    assert_eq!(bc7_precision(4 | 2 << 3), [5, 6, 5, 5]);
+    assert_eq!(bc7_precision(5 | 3 << 3), [7, 7, 8, 7]);
+    // The other control bits play no part.
+    assert_eq!(bc7_precision(5 | 0xffe0), [7, 7, 7, 8]);
+}
+
+/// A stream whose lanes decode to `records`: one fragment per lane at the
+/// lane's full alphabet.
+fn encode_records(t: &Tables, bc: u8, records: &[u8]) -> Vec<u8> {
+    let (_, widths, per) = bc_params(bc);
+    let stride = widths.len() * per;
+    let lane_bytes = widths
+        .iter()
+        .enumerate()
+        .map(|(j, &width)| {
+            let syms: Vec<u8> = records
+                .chunks_exact(stride)
+                .flat_map(|r| &r[j * per..(j + 1) * per])
+                .copied()
+                .collect();
+            let shape = (0..16)
+                .find(|&s| t.freq[usize::from(width) * 16 + usize::from(s)][0] > 1)
+                .unwrap();
+            encode_fragment(t, width, 0, shape, true, &syms).into()
+        })
+        .collect();
+    interleave_lanes(
+        t,
+        widths,
+        per,
+        records.len() / stride,
+        lane_bytes,
+        Some(records),
+    )
+}
+
+/// Whole streams through [`decode`]: a block that names a dictionary entry,
+/// the same block one further on (the entry is one more back), a block of
+/// zero residuals on its predecessor, and a block on nothing.
+#[test]
+fn blocks_rebuild_from_the_dictionary_and_from_history() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // Per rank table, the symbol of index residuals of zero.
+    let still = |rank: &[u8]| rank.iter().position(|&v| v == 0).unwrap() as u8;
+    let (still1, still3a, still3c) = (still(&t.rank1), still(&t.rank3a), still(&t.rank3c));
+    let (still4, still5) = (still(&t.rank4), still(&t.rank5));
+    let valid_ctrl7: Vec<usize> = (0..512).filter(|&i| t.ctrl7[i] != 0).collect();
+    let mut rng = Rng(0x0BAD_5EED_CAFE_F00D);
+    for round in 0..24 {
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let (block, widths, per) = bc_params(bc);
+            let stride = widths.len() * per;
+            let entry = 1 + rng.range(DICTIONARY - 1);
+            // The reference symbols naming `r` for both endpoints and indices.
+            let refer = |rec: &mut [u8], r: usize| {
+                if per == 2 {
+                    let even = (0..4).fold(0, |acc, k| acc | (r >> (2 * k) & 1) << k) as u8;
+                    let odd = (0..4).fold(0, |acc, k| acc | (r >> (2 * k + 1) & 1) << k) as u8;
+                    rec[..4].copy_from_slice(&[0, 0, even, odd]);
+                } else {
+                    rec[..2].copy_from_slice(&[0, r as u8]);
+                }
+            };
+            let mut records = vec![0u8; 4 * stride];
+            let (first, rest) = records.split_at_mut(stride);
+            for (j, &width) in widths.iter().enumerate() {
+                for p in 0..per {
+                    first[j * per + p] = rng.small_sym(1 << (width + 1));
+                }
+            }
+            if bc == 6 {
+                first[30] = rng.range(14) as u8;
+            } else if bc == 7 {
+                let code = valid_ctrl7[rng.range(valid_ctrl7.len())];
+                first[30] = (code & 31) as u8;
+                first[31] = (code >> 5) as u8;
+            }
+            refer(first, entry);
+            let (second, rest) = rest.split_at_mut(stride);
+            second.copy_from_slice(first);
+            refer(second, entry + 1);
+            let (third, fourth) = rest.split_at_mut(stride);
+            refer(third, 1);
+            for rec in [third, fourth] {
+                match bc {
+                    1 => rec[8..].fill(still1),
+                    3 => {
+                        rec[6..14].fill(still3a);
+                        rec[20..].fill(still3c);
+                    }
+                    4 => rec[4..].fill(still4),
+                    5 => rec[8..].fill(still5),
+                    // The mode and the partition are the block's own.
+                    _ => rec[30..].copy_from_slice(&first[30..]),
+                }
+            }
+
+            let src = encode_records(&t, bc, &records);
+            let mut out = vec![0xeeu8; 4 * block];
+            decode(bc, &src, &mut out, &t).unwrap();
+            let mut scalar = vec![0x11u8; 4 * block];
+            decode_impl(bc, &src, &mut scalar, &t, false).unwrap();
+            assert_eq!(out, scalar, "BC{bc} round {round}");
+            let blocks: Vec<&[u8]> = out.chunks_exact(block).collect();
+            assert_eq!(blocks[0], blocks[1], "BC{bc} round {round}");
+            assert_eq!(blocks[1], blocks[2], "BC{bc} round {round}");
+            // Endpoints 0 are stored 128 up in BC4 halves; all else is 0.
+            let nothing: &[u8] = match bc {
+                1 => &[0; 8],
+                3 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                4 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0],
+                5 => &[0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0],
+                _ => continue,
+            };
+            assert_eq!(blocks[3], nothing, "BC{bc} round {round}");
         }
     }
 }

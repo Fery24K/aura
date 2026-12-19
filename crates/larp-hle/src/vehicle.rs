@@ -304,7 +304,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, heading, pitch)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::abort_lost_return("ac_returned");
     };
     // SAFETY: `after_stub`'s return slot.
     unsafe { *slot = ret };
@@ -385,6 +385,12 @@ fn in_play(base: usize) -> bool {
             && *((base + SYS_PAUSE) as *const u8) == 0
             && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
+}
+
+/// Whether the supported title has a local player and gameplay input is active.
+pub(crate) fn in_world() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
