@@ -243,13 +243,16 @@ impl Scripted {
 }
 
 impl Source for Scripted {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let host = self.host.pad(slot);
-        if slot != 0 {
-            return host;
-        }
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+        self.host.pad(slot)
+    }
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.host.pad_is_playstation(slot)
+    }
+    fn apply_script(&mut self, slot_zero: &mut Option<PadState>) -> bool {
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        *slot_zero = Some(self.over(slot_zero.unwrap_or_default()));
+        self.buttons & B != 0
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()

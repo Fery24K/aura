@@ -21,6 +21,9 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+// Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
+// default endpoint refuses it, which otherwise leaves the game silent.
+pub mod spatial_fallback;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -63,6 +66,20 @@ pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
+
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 9b40356 (GPL-3.0-or-later).
+// A return hook without a saved address cannot safely resume the caller.
+#[cold]
+pub(crate) fn abort_lost_return(site: &str) -> ! {
+    use std::io::Write;
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("unnamed");
+    tracing::error!(site, thread, "camera hook lost its return address");
+    larp_loader::log_crash(&format!("camera hook {site} lost its return address on thread {thread:?}"));
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::abort()
+}
 
 /// Resolves a title's imports against our runtime and the host.
 #[derive(Debug, Default)]
