@@ -88,6 +88,8 @@ pub enum Target {
     /// A part of it set apart (`larp_gpu::ask_look_part`): 0 the street's share, 1 under a roof,
     /// 2 the darkest crease.
     ShadePart(usize),
+    /// The least light of a room without ray tracing (`larp_gpu::ask_room_floor`).
+    RoomFloor,
 }
 
 impl Target {
@@ -117,6 +119,7 @@ impl Target {
             Target::StreetLight => Some("new"),
             Target::ShadeLook => Some("v11"),
             Target::ShadePart(_) => Some("as Shade says"),
+            Target::RoomFloor => Some("as in v12"),
         }
     }
 
@@ -145,7 +148,8 @@ impl Target {
             | Target::NightFloor
             | Target::StreetLight
             | Target::ShadeLook
-            | Target::ShadePart(_) => false,
+            | Target::ShadePart(_)
+            | Target::RoomFloor => false,
         }
     }
 }
@@ -165,6 +169,8 @@ pub enum ScreenEffect {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
+    /// The final composite's local exposure (`larp_gpu::shader_cache`).
+    LocalExposure,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -621,6 +627,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
+        key: "local_exposure",
+        page: Page::Picture,
+        label: "Local exposure",
+        about: "Experimental, to compare. Off: the game does not brighten the dark parts of the picture by themselves.",
+        target: Target::ScreenEffect(ScreenEffect::LocalExposure),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_LOCAL_EXPOSURE"),
+    },
+    Setting {
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
@@ -719,6 +735,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("10%", 0.1), c("20%", 0.2), c("30%", 0.3), c("40%", 0.4)],
         when: When::Now,
         env: Some("LARP_AMBIENT_LOOK_CREASE"),
+    },
+    Setting {
+        key: "room_floor",
+        page: Page::Picture,
+        label: "Indoor ambient floor",
+        about: "Least light in rooms without ray tracing. low, medium: darker rooms, the street as it is. off: none.",
+        target: Target::RoomFloor,
+        choices: &[c("off", 0.0), c("low", 0.008), c("medium", 0.015), c("v12", 0.03)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",
@@ -973,7 +999,7 @@ mod tests {
 
     #[test]
     fn the_screen_effects_keep_the_titles_look_unless_asked() {
-        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"];
+        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze", "local_exposure"];
         for key in keys {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");

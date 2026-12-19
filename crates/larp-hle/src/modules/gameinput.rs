@@ -475,6 +475,8 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let held = keys.iter().any(|k| k.virtual_key == F9);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
+        // (And marks the moment in the light trace: seen in a clip, and said in the log.)
+        larp_gpu::mark_light();
     }
     keys.retain(|k| k.virtual_key != F9);
     keys

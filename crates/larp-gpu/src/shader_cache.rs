@@ -260,6 +260,7 @@ static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
 static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
 static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
 static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static KEEP_LOCAL_EXPOSURE: AtomicBool = AtomicBool::new(true);
 
 /// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
 static ASKED: OnceLock<Strips> = OnceLock::new();
@@ -292,6 +293,12 @@ pub fn ask_heat_haze(kept: bool) {
     ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
 }
 
+/// Keeps the final composite's local exposure (`kept`) or leaves it out, the global exposure as it
+/// is (the `F10` `local_exposure` row, `LARP_LOCAL_EXPOSURE`); as [`ask_depth_of_field`].
+pub fn ask_local_exposure(kept: bool) {
+    ask(&KEEP_LOCAL_EXPOSURE, kept, "local_exposure", |s| s.local);
+}
+
 fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
     keep.store(kept, Ordering::Relaxed);
     if let Some(&asked) = ASKED.get()
@@ -306,12 +313,13 @@ fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
 }
 
 /// The strips for the screen effects kept or not.
-fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool, local: bool) -> Strips {
     Strips {
         vignette: !vignette,
         gradient: !dark_edges,
         dof: !depth_of_field,
         heat_haze: !heat_haze,
+        local: !local,
     }
 }
 
@@ -327,6 +335,7 @@ pub(crate) fn postfx_asked() -> Strips {
             KEEP_VIGNETTE.load(Ordering::Relaxed),
             KEEP_DARK_EDGES.load(Ordering::Relaxed),
             KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+            KEEP_LOCAL_EXPOSURE.load(Ordering::Relaxed),
         );
         if asked.any() {
             tracing::info!(
@@ -334,8 +343,9 @@ pub(crate) fn postfx_asked() -> Strips {
                 vignette = !asked.vignette,
                 dark_edges = !asked.gradient,
                 heat_haze = !asked.heat_haze,
-                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
-                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
+                local_exposure = !asked.local,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze / local_exposure, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE / LARP_LOCAL_EXPOSURE = 0): \
                  the programs they change are translated without them"
             );
         }
@@ -371,6 +381,10 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
         u8::from(strips.dof),
         u8::from(strips.heat_haze),
     ]);
+    // (Apart, so the entries made before it keep their keys.)
+    if strips.local {
+        hasher.update(b"local exposure");
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -699,7 +713,9 @@ mod tests {
             postfx_key([7; 32], Strips { dof: true, ..none }),
             postfx_key([7; 32], Strips { heat_haze: true, ..none }),
             postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true, ..none }),
+            postfx_key([7; 32], Strips { local: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, local: true, ..none }),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
@@ -713,15 +729,16 @@ mod tests {
     fn each_effect_left_out_is_its_own_strip() {
         let none = Strips::default();
         // Every effect kept, as by default: nothing is left out.
-        assert_eq!(strips_of(true, true, true, true), none);
-        assert!(!strips_of(true, true, true, true).any());
-        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
-        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
-        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
-        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(strips_of(true, true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false, true), Strips { heat_haze: true, ..none });
+        assert_eq!(strips_of(true, true, true, true, false), Strips { local: true, ..none });
         assert_eq!(
-            strips_of(false, false, false, false),
-            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+            strips_of(false, false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true, local: true }
         );
     }
 }

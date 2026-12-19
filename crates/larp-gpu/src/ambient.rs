@@ -745,6 +745,40 @@ fn env_floor(set: Option<&str>) -> f32 {
     set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.03)
 }
 
+/// The menu's choice for the least light of a room alone; NaN: none, [`floor`]'s.
+static ROOM_FLOOR: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+
+/// The menu's choice for the least light of a room (`None`: as `LARP_AMBIENT_FLOOR` says, v12's).
+pub fn ask_room_floor(value: Option<f32>) {
+    let value = value.filter(|v| v.is_finite()).map_or(f32::NAN, |v| v.clamp(0.0, 1.0)).to_bits();
+    if ROOM_FLOOR.swap(value, AtomicOrdering::Relaxed) != value {
+        tracing::info!(value = f32::from_bits(value), inherited = floor(), "indirect light: the least light of a room is changed (NaN: as inherited)");
+    }
+}
+
+/// The least light where the camera is: [`by_place`]'s, but for what the menu chose for rooms, which
+/// comes in over the first second a place is known (the grid is made after the first frames, and a
+/// room would go dark at once).
+fn room_floor(outdoors: Option<f32>) -> f32 {
+    static KNOWN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut since = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = if outdoors.is_some() {
+        since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32().min(1.0)
+    } else {
+        *since = None;
+        0.0
+    };
+    floor_in(outdoors, floor(), Some(f32::from_bits(ROOM_FLOOR.load(AtomicOrdering::Relaxed))).filter(|v| v.is_finite()), known)
+}
+
+/// [`room_floor`]: `base` the inherited one, `chosen` the menu's, `known` how far it has come in. In a
+/// street it is the inherited one's, so the street does not change with it.
+fn floor_in(outdoors: Option<f32>, base: f32, chosen: Option<f32>, known: f32) -> f32 {
+    let Some(out) = outdoors else { return base };
+    let inside = known * (1.0 - out * out * (3.0 - 2.0 * out));
+    chosen.map_or(base, |c| base + (c - base) * inside) * (1.0 - 0.5 * out)
+}
+
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
 /// without it): the share of the outdoors' light the shade gets, the least light of a room, and
 /// what is left of the caps of the air and of particles (a room's air at its walls' light is a
@@ -2084,26 +2118,32 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
 /// its EV now and the EV it goes to; the rest is what `mean` keeps ([`KEPT`]).
 pub(crate) mod exposure {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    use crate::lighttrace::{Config, DayNight, Done, Pass, Pending, Piece, Recorder, Ring, SLOTS, Sample, sky_of};
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
 
     /// `PS_CalculateExposure`'s hash.
     pub(crate) const PROGRAM: &str = "00fae01469d3945d";
-    /// Copies of the light's numbers lie behind the texel's row, one a frame in turn, each read when
-    /// its turn comes again: by then the card is done with it, and nothing waits.
-    const TURNS: u64 = 8;
-    const KEPT_AT: u64 = 256;
+    /// A frame's copies lie in a slot of the read-back buffer (`crate::lighttrace::Ring`): the light's
+    /// numbers, a mark after each of the three copies, the exposure's texel, three rows of the picture.
     const KEPT_BYTES: u64 = KEPT * 16;
+    pub(super) const MARK_AT: u64 = 256;
+    const TEXEL_AT: u64 = 512;
+    const ROWS_AT: u64 = 1024;
+    const ROW_BYTES: u64 = 32768;
+    /// Where the rows are, in hundredths of the picture's height (clear of the map and of the help's text).
+    const ROWS: [u32; 3] = [30, 50, 70];
+    pub(super) const SLOT_BYTES: u64 = ROWS_AT + ROWS.len() as u64 * ROW_BYTES;
     /// `HELD` in the cells.
     const HELD_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 
-    /// A copy of the texel is wanted for the next line.
-    static TEXEL: AtomicBool = AtomicBool::new(false);
-    /// Texels copied so far, the draws of the program whose target was not as expected, and
-    /// whether the last was of half floats.
+    /// What this frame's draws are still looked at for.
+    static WANTED: AtomicU32 = AtomicU32::new(0);
+    const EXPOSURE: u32 = 1;
+    const PICTURE: u32 = 2;
+    /// Texels copied so far, and the draws of the program whose target was not as expected.
     static COPIED: AtomicU32 = AtomicU32::new(0);
     static REFUSED: AtomicU32 = AtomicU32::new(0);
-    static HALVES: AtomicBool = AtomicBool::new(false);
 
     struct Back(ID3D12Resource, *const u8);
     // SAFETY: a free-threaded object and its mapping, which lives as long.
@@ -2114,7 +2154,7 @@ pub(crate) mod exposure {
     fn back() -> Option<&'static Back> {
         static BACK: OnceLock<Option<Back>> = OnceLock::new();
         BACK.get_or_init(|| {
-            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, KEPT_AT + TURNS * KEPT_BYTES)?;
+            let buffer = host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, u64::from(SLOTS) * SLOT_BYTES)?;
             let mut at = std::ptr::null_mut();
             // SAFETY: a read-back buffer may stay mapped.
             unsafe { buffer.Map(0, None, Some(&mut at)) }.ok()?;
@@ -2123,15 +2163,99 @@ pub(crate) mod exposure {
         .as_ref()
     }
 
-    /// Whether a draw is to be looked at for the exposure's ([`note_texel`]).
+    /// `LARP_LIGHT_TRACE`: the file of the moments; none: no trace, and the exposure read for the log alone.
+    fn trace_file() -> Option<&'static std::path::PathBuf> {
+        static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        FILE.get_or_init(|| std::env::var_os("LARP_LIGHT_TRACE").filter(|f| !f.is_empty()).map(Into::into)).as_ref()
+    }
+
+    /// Whether a draw of `count` vertices is to be looked at for the exposure's ([`note_texel`]) or the
+    /// final pass's ([`note_picture`]): both cover a target with a triangle or two.
     #[inline(always)]
-    pub(crate) fn wanted() -> bool {
-        TEXEL.load(Relaxed)
+    pub(crate) fn wanted(count: u32) -> bool {
+        count <= 6 && WANTED.load(Relaxed) != 0
+    }
+
+    /// After a copy of frame `frame` into `slot`, its mark, written once all before it is done.
+    pub(super) fn mark(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, slot: u32, piece: Piece, frame: u32) {
+        use windows::core::Interface;
+        let Ok(list) = list.cast::<ID3D12GraphicsCommandList2>() else { return };
+        // SAFETY: a live buffer in the copy state read-back buffers stay in; an open list.
+        unsafe {
+            let at = back.GetGPUVirtualAddress() + u64::from(slot) * SLOT_BYTES + MARK_AT + piece as u64 * 4;
+            let word = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: frame };
+            list.WriteBufferImmediate(1, &word, Some(&D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT));
+        }
+    }
+
+    /// Copies the parts `boxes` of `target`, which the draw just before wrote, each to its place in the buffer.
+    fn copy(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, target: &ID3D12Resource, format: DXGI_FORMAT, boxes: &[(u64, D3D12_BOX)]) {
+        let [there, home] = crate::barriers::from_target(target);
+        crate::barriers::record_textures(list, &[there]);
+        copy_parts(list, back, target, format, boxes);
+        crate::barriers::record_textures(list, &[home]);
+    }
+
+    /// [`copy`], `target` in the state a copy needs.
+    pub(super) fn copy_parts(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, target: &ID3D12Resource, format: DXGI_FORMAT, boxes: &[(u64, D3D12_BOX)]) {
+        for &(offset, part) in boxes {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed for the call, not released.
+                pResource: unsafe { std::mem::transmute_copy(target) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: part.right - part.left, Height: 1, Depth: 1, RowPitch: ROW_BYTES as u32 },
+                    },
+                },
+            };
+            // SAFETY: an open list; locations of live resources in the states a copy needs.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part)) };
+        }
+    }
+
+    /// The rows of a picture of `width` by `height`, `bytes` a texel, in slot `slot`; and their texels.
+    pub(super) fn rows_of(slot: u32, width: u32, height: u32, bytes: u32) -> ([(u64, D3D12_BOX); ROWS.len()], u32) {
+        let long = width.min(ROW_BYTES as u32 / bytes);
+        let left = (width - long) / 2;
+        let rows = std::array::from_fn(|n| {
+            let y = height * ROWS[n] / 100;
+            (u64::from(slot) * SLOT_BYTES + ROWS_AT + n as u64 * ROW_BYTES, D3D12_BOX { left, top: y, front: 0, right: left + long, bottom: y + 1, back: 1 })
+        });
+        (rows, long)
+    }
+
+    /// What `spread` says of the rows at `base`, a slot the card is done with.
+    ///
+    /// # Safety
+    /// `base` is a whole slot that can be read.
+    pub(super) unsafe fn picture_at(base: *const u8, format: i32, width: u32) -> [f32; 3] {
+        let bytes = crate::lighttrace::texel_bytes(format).unwrap_or(4);
+        let mut of = Vec::with_capacity(400);
+        for row in 0..ROWS.len() as u64 {
+            for x in (0..width).step_by((width / 120).max(1) as usize) {
+                let mut b = [0u8; 8];
+                // SAFETY: the caller's; inside the row copied.
+                unsafe { std::ptr::copy_nonoverlapping(base.add((ROWS_AT + row * ROW_BYTES) as usize + (x * bytes) as usize), b.as_mut_ptr(), bytes as usize) };
+                of.extend(crate::lighttrace::brightness(format, &b));
+            }
+        }
+        crate::lighttrace::spread(&mut of)
     }
 
     /// After the exposure's draw ([`PROGRAM`]) into `target`, a texel of four floats (whole ones in
     /// this title; v11 took it for half ones and read none).
     pub(crate) fn note_texel(list: &HostList, target: &ID3D12Resource) {
+        if WANTED.load(Relaxed) & EXPOSURE == 0 {
+            return;
+        }
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { target.GetDesc() };
         if ![DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT].contains(&desc.Format) || desc.SampleDesc.Count != 1 {
@@ -2140,32 +2264,38 @@ pub(crate) mod exposure {
             }
             return;
         }
-        let Some(back) = back().filter(|_| TEXEL.swap(false, Relaxed)) else { return };
-        HALVES.store(desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, Relaxed);
-        let [there, home] = crate::barriers::from_target(target);
-        crate::barriers::record_textures(&list.list, &[there]);
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed for the call, not released.
-            pResource: unsafe { std::mem::transmute_copy(target) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&back.0) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: desc.Format, Width: 1, Height: 1, Depth: 1, RowPitch: 256 },
-                },
-            },
-        };
+        let Some(back) = back().filter(|_| WANTED.fetch_and(!EXPOSURE, Relaxed) & EXPOSURE != 0) else { return };
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(line) = line.as_mut() else { return };
+        let at = line.began.elapsed().as_secs_f32();
+        let Some((slot, p)) = line.ring.current() else { return };
+        p.exposure = Some((at, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT));
         let texel = D3D12_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
-        // SAFETY: an open list; locations of live resources in the states a copy needs.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&texel)) };
-        crate::barriers::record_textures(&list.list, &[home]);
+        copy(&list.list, &back.0, target, desc.Format, &[(u64::from(slot) * SLOT_BYTES + TEXEL_AT, texel)]);
+        mark(&list.list, &back.0, slot, Piece::Exposure, p.frame);
         COPIED.fetch_add(1, Relaxed);
+    }
+
+    /// After the final pass's draw into `target`: three rows of the picture, and what the pass was given.
+    pub(crate) fn note_picture(list: &HostList, target: &ID3D12Resource, pass: Pass) {
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { target.GetDesc() };
+        let Some(bytes) = crate::lighttrace::texel_bytes(desc.Format.0)
+            .filter(|_| desc.SampleDesc.Count == 1 && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width >= 256)
+        else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(format = desc.Format.0, "final pass: its target is of a kind that is not read, no picture in the light trace"));
+            return;
+        };
+        let Some(back) = back().filter(|_| WANTED.fetch_and(!PICTURE, Relaxed) & PICTURE != 0) else { return };
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((slot, p)) = line.as_mut().and_then(|l| l.ring.current()) else { return };
+        // (A footprint names a whole format.)
+        let format = DXGI_FORMAT(match desc.Format.0 { 9 => 10, 23 => 24, 27 => 28, 90 => 87, f => f });
+        let (rows, width) = rows_of(slot, desc.Width as u32, desc.Height, bytes);
+        (p.picture, p.pass) = (Some((format.0, width)), Some(pass));
+        copy(&list.list, &back.0, target, format, &rows);
+        mark(&list.list, &back.0, slot, Piece::Picture, p.frame);
     }
 
     /// The texel's four floats from its bytes.
@@ -2220,84 +2350,213 @@ pub(crate) mod exposure {
         said: f32,
         asked: f32,
         frames: u32,
-        copied: u32,
-        turn: u64,
+        ring: Ring,
         jumps: Jumps,
-        exposure: String,
+        recorder: Recorder,
+        hour: DayNight,
+        marks: u32,
+        /// The last exposure read and when its copy was asked for; texels that are no exposure.
+        ev: Option<((f32, f32), f32)>,
+        invalid: u32,
+        last: Option<(Kept, Sample)>,
+        /// Seconds this took since the last line.
+        took: f32,
+        /// The options last said (with the floor of no place).
+        said_of: Option<Config>,
     }
 
-    /// After `mean`, once a frame: its numbers are copied for later, those of some frames ago looked
-    /// at for a jump, and once a second said.
+    static LINE: Mutex<Option<Line>> = Mutex::new(None);
+
+    /// The options that bear on what is measured, as this frame is recorded with them.
+    fn config(outdoors: Option<f32>) -> Config {
+        let left_out = crate::shader_cache::postfx_asked();
+        Config {
+            indirect: ["legacy", "darner", "stabilized", "off"][estimator() as usize],
+            shade: LOOKS[LOOK.load(Relaxed) as usize % LOOKS.len()].0,
+            floor: room_floor(outdoors),
+            street_v11: STREET_V11.load(Relaxed),
+            edges: !left_out.gradient,
+            local: !left_out.local,
+        }
+    }
+
+    impl Line {
+        /// A frame whose copies came, or whose time is up.
+        fn took_in(&mut self, back: &Back, slot: u32, d: &Done) {
+            // SAFETY: inside the mapped buffer; the marks of what is read say the card is done with it.
+            let base = unsafe { back.1.add((u64::from(slot) * SLOT_BYTES) as usize) };
+            let p = &d.of;
+            let mut own_ev = None;
+            if let Some((at, halves)) = p.exposure.filter(|_| d.exposure) {
+                // SAFETY: as above, aligned.
+                let texel = texel_of(unsafe { base.add(TEXEL_AT as usize).cast::<[u32; 4]>().read_volatile() }, halves);
+                own_ev = evs(texel).map(|ev| (ev, at));
+                match own_ev {
+                    Some(_) => self.ev = own_ev,
+                    None => self.invalid += 1,
+                }
+            }
+            // SAFETY: as above.
+            let picture = p.picture.filter(|_| d.picture).map_or([f32::NAN; 3], |(format, width)| unsafe { picture_at(base, format, width) });
+            if !d.light {
+                return;
+            }
+            // SAFETY: as above, aligned; the card writes whole numbers.
+            let kept = unsafe { base.cast::<Kept>().read_volatile() };
+            let [_, [seen, ..], _, [_, _, street_now, _], [sky_luma, sky_part, sky_lit, ours], _, [title, added, gap, middle], [rule, ..]] = kept;
+            let sample = Sample {
+                frame: p.frame,
+                at: p.at,
+                config: p.config,
+                outdoors: p.outdoors.unwrap_or(-1.0),
+                ev: own_ev.map_or([f32::NAN; 4], |((now, to), at)| [now, to, now.exp2(), at]),
+                light: [seen, middle, title, added, ours, street_now, sky_luma, sky_part],
+                picture,
+                pass: p.pass.unwrap_or(Pass { scale: f32::NAN, local: [f32::NAN; 5], ..Pass::default() }),
+            };
+            self.last = Some((kept, sample));
+            let ev = self.ev.filter(|e| p.at - e.1 < 1.0).map_or(f32::NAN, |e| e.0.0);
+            if let Some(was) = self.jumps.next(p.at, [seen, middle, title, added, ev]) {
+                tracing::info!(
+                    "light_jump #{}: seen {:.4} -> {seen:.4} | middle {:.4} -> {middle:.4} | title_indirect {:.4} -> {title:.4} | ours {:.4} -> {added:.4} | exposure {:.2} -> {ev:.2} EV | street={street_now:.4} outdoors={:.2} frame={} (ours here: ours_added, over the picture)",
+                    self.jumps.count, was[0], was[1], was[2], was[3], was[4], sample.outdoors, p.frame
+                );
+            }
+            let Some(file) = trace_file() else { return };
+            let leap = (rule == 2.0).then_some(gap > 0.0);
+            if let Some(v) = self.hour.next(p.at, own_ev.map(|e| e.0.0), sky_of(sky_luma, sky_part, sky_lit), sample.outdoors, leap) {
+                tracing::info!(
+                    "day_night (not in use): the street's light leaps {} from {street_now:.4} ({gap:+.1} EV), the new rule {}: {} | exposure={ev:.2} sky={sky_luma:.4} of={:.0}% frame={} | let={} refused={} not_known={}",
+                    if gap > 0.0 { "up" } else { "down" },
+                    match v.lets { Some(true) => "would let it", Some(false) => "would refuse it", None => "does not know" },
+                    v.why, sky_part * 100.0, p.frame, self.hour.counts[0], self.hour.counts[1], self.hour.counts[2]
+                );
+            }
+            let marks = crate::lighttrace::marks();
+            let new = marks.wrapping_sub(std::mem::replace(&mut self.marks, marks));
+            if let Some(m) = self.recorder.next(sample, new) {
+                tracing::info!(
+                    "light_trace #{}: {} at {:.2} s (frame {}), held {}, {} frames written, {} more in it | lost copies={} not written={}",
+                    m.id, m.cause, m.began, m.lines.iter().find(|l| l.at >= m.began).map_or(0, |l| l.frame),
+                    m.held.map_or("longer than followed".to_owned(), |h| format!("{h:.2} s")), m.lines.len(), m.grouped, self.ring.lost, self.recorder.suppressed
+                );
+                crate::lighttrace::write(file.clone(), m);
+            }
+        }
+
+        /// The line a second: the last frame whose numbers came.
+        fn say(&mut self, at: f32, ago: f32) {
+            let Some((kept, sample)) = self.last else { return };
+            let [held, [seen, level, clipped, spoilt], _, [raw, goes_to, street_now, far], [sky_luma, sky_part, sky_lit, ours], [_, hours, _, roofed], [title, added, gap, middle], [rule, ..]] = kept;
+            let exposure = match (COPIED.load(Relaxed), REFUSED.load(Relaxed), self.ev) {
+                (0, 0, _) => "not read (its draw was not met)".to_owned(),
+                (0, n, _) => format!("not read ({n} draws into another kind of target)"),
+                (_, _, Some(((now, target), of))) => format!("exp_curr={now:.2} exp_target={target:.2} EV{}", if at - of > 1.0 { " (old)" } else { "" }),
+                (..) => format!("not valid ({} texels)", self.invalid),
+            };
+            let outdoors = Some(sample.outdoors).filter(|o| *o >= 0.0);
+            let look = look();
+            let (street_share, ..) = by_place(outdoors, floor(), sky(), 1.0, true, look);
+            let bound = match by_room(look.by_room, outdoors) {
+                of if of > 0.0 => (of * level / (street_now * street_share).max(1e-9)).clamp(ROOM_LEAST, 1.0),
+                _ => 1.0,
+            };
+            tracing::info!(
+                "exposure: {exposure} | light: {:?} seen={seen:.4} middle={middle:.4} avg_luma={level:.4} held_back={:.0}% filled={:.4} bad_frames={spoilt:.0} under_roof={} outdoors={:.2} \
+                 | street: raw={raw:.4} goes_to={goes_to:.4} now={street_now:.4} ours={ours:.4} off={gap:+.1}EV by={} hours={hours:.0} roofed={roofed:.0}s far={:.0}% \
+                 | sky={sky_luma:.4} of={:.0}% lit={:.0}% | title_indirect={title:.4} ours_added={added:.4} \
+                 | {} street_share={street_share:.2} x{bound:.2} floor={:.3} crease={:.2} | frame={:.0}ms jumps={} \
+                 | picture={:.3}/{:.3}/{:.3} pass={} scale={:.4} local={:?} sample={} age={:.0}ms lost={} trace={:.0}us",
+                estimator(),
+                clipped * 100.0,
+                0.2126 * held[0] + 0.7152 * held[1] + 0.0722 * held[2],
+                covered(outdoors),
+                sample.outdoors,
+                ["none", "slow", "leap", "held", "v11"][(rule as usize).min(4)],
+                far * 100.0,
+                sky_part * 100.0,
+                sky_lit * 100.0,
+                LOOKS[LOOK.load(Relaxed) as usize % LOOKS.len()].0,
+                sample.config.floor,
+                look.crease,
+                ago * 1000.0 / self.frames.max(1) as f32,
+                self.jumps.count,
+                sample.picture[0],
+                sample.picture[1],
+                sample.picture[2],
+                if sample.pass.program.is_empty() { "none" } else { sample.pass.program },
+                sample.pass.scale,
+                sample.pass.local,
+                sample.frame,
+                (at - sample.at) * 1000.0,
+                self.ring.lost,
+                self.took * 1e6 / self.frames.max(1) as f32,
+            );
+        }
+    }
+
+    /// After `mean`, once a frame: its numbers are copied for later, those of the frames whose copies came
+    /// looked at for a jump, and once a second said.
     pub(super) fn note_mean(list: &HostList, cells: &ID3D12Resource) {
-        static LINE: Mutex<Option<Line>> = Mutex::new(None);
         let Some(back) = back() else { return };
-        let turn = {
+        let (slot, frame) = {
             let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
             let line = line.get_or_insert_with(|| Line {
-                began: std::time::Instant::now(), said: 0.0, asked: 0.0, frames: 0, copied: 0, turn: 0, jumps: Jumps::default(), exposure: String::new(),
+                began: std::time::Instant::now(),
+                said: 0.0,
+                asked: 0.0,
+                frames: 0,
+                ring: Ring::default(),
+                jumps: Jumps::default(),
+                recorder: Recorder::default(),
+                hour: DayNight::default(),
+                marks: crate::lighttrace::marks(),
+                ev: None,
+                invalid: 0,
+                last: None,
+                took: 0.0,
+                said_of: None,
             });
             let at = line.began.elapsed().as_secs_f32();
-            let slot = KEPT_AT + line.turn % TURNS * KEPT_BYTES;
-            // SAFETY: inside the mapped buffer, aligned; the card writes whole numbers.
-            let kept = unsafe { back.1.add(slot as usize).cast::<Kept>().read_volatile() };
-            let [held, [seen, level, clipped, spoilt], _, [raw, goes_to, street_now, far], [sky_luma, sky_part, sky_lit, ours], [_, hours, _, roofed], [title, added, gap, middle], [rule, ..]] = kept;
-            // SAFETY: as above. (A copy under way may tear it: then it is none, by `evs`.)
-            let texel = texel_of(unsafe { back.1.cast::<[u32; 4]>().read_volatile() }, HALVES.load(Relaxed));
-            let ev = evs(texel).filter(|_| COPIED.load(Relaxed) > 0).map_or(f32::NAN, |e| e.0);
-            line.frames += 1;
             let outdoors = crate::rtproxy::outdoors();
-            if line.turn >= TURNS && let Some(was) = line.jumps.next(at, [seen, middle, title, added, ev]) {
+            let config = config(outdoors);
+            let new = Pending { frame: 0, at, config, outdoors, exposure: None, picture: None, pass: None };
+            let options = Some(Config { floor: 0.0, ..config });
+            if line.said_of != options {
+                line.said_of = options;
                 tracing::info!(
-                    "light_jump #{}: seen {:.4} -> {seen:.4} | middle {:.4} -> {middle:.4} | title_indirect {:.4} -> {title:.4} | ours {:.4} -> {added:.4} | exposure {:.2} -> {ev:.2} EV | street={street_now:.4} outdoors={:.2}",
-                    line.jumps.count, was[0], was[1], was[2], was[3], was[4], outdoors.unwrap_or(-1.0)
+                    indirect = config.indirect, shade = config.shade, room_floor = f32::from_bits(ROOM_FLOOR.load(Relaxed)), room_floor_inherited = floor(),
+                    street_light = if config.street_v11 { "v11" } else { "new" }, dark_edges = config.edges, local_exposure = config.local,
+                    trace = trace_file().is_some(), from_frame = line.ring.frame + 1,
+                    "light: the options in force (the day and night rule in use is v12's; the new one only says what it would do)"
                 );
             }
+            let mark = |slot: u32, piece: Piece| {
+                // SAFETY: inside the mapped buffer, aligned; the card writes it whole.
+                unsafe { back.1.add((u64::from(slot) * SLOT_BYTES + MARK_AT) as usize + piece as usize * 4).cast::<u32>().read_volatile() }
+            };
+            // (What came is looked at before this frame's copies go into its slot.)
+            let mut came = Vec::new();
+            let slot = line.ring.begin(new, mark, |slot, d| came.push((slot, d)));
+            for (slot, d) in &came {
+                line.took_in(back, *slot, d);
+            }
+            line.frames += 1;
             let ago = at - line.said;
             if ago >= 1.0 {
-                let (copied, refused) = (COPIED.load(Relaxed), REFUSED.load(Relaxed));
-                line.exposure = match (copied, refused, evs(texel)) {
-                    (0, 0, _) => "not read (its draw was not met)".to_owned(),
-                    (0, n, _) => format!("not read ({n} draws into another kind of target)"),
-                    (_, _, Some((now, target))) => format!("exp_curr={now:.2} exp_target={target:.2} EV{}", if copied == line.copied { " (old)" } else { "" }),
-                    (_, _, None) => format!("not valid (raw {texel:?})"),
-                };
-                line.copied = copied;
-                let look = look();
-                let (street_share, room_floor, ..) = by_place(outdoors, floor(), sky(), 1.0, true, look);
-                let bound = match by_room(look.by_room, outdoors) {
-                    of if of > 0.0 => (of * level / (street_now * street_share).max(1e-9)).clamp(ROOM_LEAST, 1.0),
-                    _ => 1.0,
-                };
-                tracing::info!(
-                    "exposure: {} | light: {:?} seen={seen:.4} middle={middle:.4} avg_luma={level:.4} held_back={:.0}% filled={:.4} bad_frames={spoilt:.0} under_roof={} outdoors={:.2} \
-                     | street: raw={raw:.4} goes_to={goes_to:.4} now={street_now:.4} ours={ours:.4} off={gap:+.1}EV by={} hours={hours:.0} roofed={roofed:.0}s far={:.0}% \
-                     | sky={sky_luma:.4} of={:.0}% lit={:.0}% | title_indirect={title:.4} ours_added={added:.4} \
-                     | {} street_share={street_share:.2} x{bound:.2} floor={room_floor:.3} crease={:.2} | frame={:.0}ms jumps={}",
-                    line.exposure,
-                    estimator(),
-                    clipped * 100.0,
-                    0.2126 * held[0] + 0.7152 * held[1] + 0.0722 * held[2],
-                    covered(outdoors),
-                    outdoors.unwrap_or(-1.0),
-                    ["none", "slow", "leap", "held", "v11"][(rule as usize).min(4)],
-                    far * 100.0,
-                    sky_part * 100.0,
-                    sky_lit * 100.0,
-                    LOOKS[LOOK.load(Relaxed) as usize % LOOKS.len()].0,
-                    look.crease,
-                    ago * 1000.0 / line.frames as f32,
-                    line.jumps.count,
-                );
-                (line.said, line.frames) = (at, 0);
+                line.say(at, ago);
+                (line.said, line.frames, line.took) = (at, 0, 0.0);
             }
-            // Five times a second, for one frame: its draw comes once in each, and every draw is looked at.
-            let ask = at - line.asked >= 0.2;
+            // Every frame for the trace; else five times a second, for one frame: its draw comes once in
+            // each, and every draw is looked at.
+            let trace = trace_file().is_some();
+            let ask = trace || at - line.asked >= 0.2;
             if ask {
                 line.asked = at;
             }
-            TEXEL.store(ask, Relaxed);
-            line.turn += 1;
-            line.turn - 1
+            WANTED.store(if trace { EXPOSURE | PICTURE } else if ask { EXPOSURE } else { 0 }, Relaxed);
+            line.took += line.began.elapsed().as_secs_f32() - at;
+            (slot, line.ring.frame)
         };
         let moved = |before, after| D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -2315,9 +2574,10 @@ pub(crate) mod exposure {
         // SAFETY: an open list; the cells are in the unordered access state the pass left.
         unsafe {
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.list.CopyBufferRegion(&back.0, KEPT_AT + turn % TURNS * KEPT_BYTES, cells, HELD_AT, KEPT_BYTES);
+            list.list.CopyBufferRegion(&back.0, u64::from(slot) * SLOT_BYTES, cells, HELD_AT, KEPT_BYTES);
             list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         }
+        mark(&list.list, &back.0, slot, Piece::Light, frame);
     }
 }
 
@@ -2402,8 +2662,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[HOLD_BY..STREET_AT].copy_from_slice(&estimator_words(estimator(), tune(), dt, turn));
     let outdoors = crate::rtproxy::outdoors();
     let look = look();
-    let (sky_share, lowest, of_air, of_alpha, most) =
+    let (sky_share, _, of_air, of_alpha, most) =
         by_place(outdoors, floor(), sky(), most, larp_shader::soft_rt(), look);
+    let lowest = room_floor(outdoors);
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
@@ -2809,6 +3070,89 @@ mod on_a_card {
             let sum: f32 = (0..90).flat_map(|y| (0..53).map(move |x| (x, y))).map(|(x, y)| luma(of(x, y))).sum();
             let slow = self.cell(CELLS);
             sum / (90.0 * 53.0) * (1.0 - hold) + luma([slow[0], slow[1], slow[2]]) * hold
+        }
+    }
+
+    /// The light trace's copies of the final pass's target: three rows of a full HD picture and the mark
+    /// after them arrive in their own slot, and what they cost.
+    #[test]
+    fn the_rows_of_the_picture_and_their_mark_arrive() {
+        use super::exposure::{MARK_AT, SLOT_BYTES, copy_parts, mark, picture_at, rows_of};
+        use crate::lighttrace::{Piece, SLOTS};
+        let Some(mut rig) = Rig::new() else { return };
+        let back = resource(&rig.device, D3D12_HEAP_TYPE_READBACK, false, u64::from(SLOTS) * SLOT_BYTES);
+        let (width, height, format) = (1920u32, 1080u32, DXGI_FORMAT_R10G10B10A2_UNORM);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width.into(),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut target: Option<ID3D12Resource> = None;
+        // SAFETY: plain creations on the test's own device; an open list, each run waited for.
+        unsafe {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            rig.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).unwrap();
+            let target = target.unwrap();
+            let views: ID3D12DescriptorHeap = rig
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let view = views.GetCPUDescriptorHandleForHeapStart();
+            rig.device.CreateRenderTargetView(&target, None, view);
+            let moved = |before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&target),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            };
+            let (rows, long) = rows_of(0, width, height, 4);
+            assert_eq!((long, rows[1].1.top, rows[1].1.bottom), (1920, 540, 541));
+            for n in 0..40u32 {
+                let (slot, level) = (n % SLOTS, 0.1 + 0.02 * n as f32);
+                // Three rows in four tenths, one half as bright.
+                rig.list.ClearRenderTargetView(view, &[level, level, level, 1.0], None);
+                let dark = windows::Win32::Foundation::RECT { left: 0, top: 300, right: 1920, bottom: 400 };
+                rig.list.ClearRenderTargetView(view, &[level / 2.0, level / 2.0, level / 2.0, 1.0], Some(&[dark]));
+                rig.list.EndQuery(&rig.clock, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                rig.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                copy_parts(&rig.list, &back, &target, format, &rows_of(slot, width, height, 4).0);
+                rig.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                mark(&rig.list, &back, slot, Piece::Picture, 1000 + n);
+                rig.list.EndQuery(&rig.clock, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                rig.list.ResolveQueryData(&rig.clock, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rig.back, 0);
+                rig.run();
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                let base = at.cast::<u8>().add((u64::from(slot) * SLOT_BYTES) as usize);
+                assert_eq!(base.add(MARK_AT as usize + Piece::Picture as usize * 4).cast::<u32>().read_volatile(), 1000 + n);
+                let [low, middle, high] = picture_at(base, format.0, long);
+                assert!((low - level / 2.0).abs() < 2e-3 && (middle - level).abs() < 2e-3 && (high - level).abs() < 2e-3, "{n}: {low} {middle} {high}");
+                // (Mapped again next time: it may stay mapped.)
+                if n == 39 {
+                    let mut at = std::ptr::null_mut();
+                    rig.back.Map(0, None, Some(&mut at)).unwrap();
+                    let [from, to] = at.cast::<[u64; 2]>().read();
+                    rig.back.Unmap(0, None);
+                    println!("the picture's copy: {:.1} us on the card", (to - from) as f64 * 1e6 / rig.queue.GetTimestampFrequency().unwrap() as f64);
+                    let began = std::time::Instant::now();
+                    for _ in 0..1000 {
+                        std::hint::black_box(picture_at(base, format.0, long));
+                    }
+                    println!("its reading: {:.1} us on the processor", began.elapsed().as_secs_f64() * 1e3);
+                }
+            }
         }
     }
 
@@ -3257,6 +3601,28 @@ mod tests {
         // Sixteen frames of a sixteenth come as far as one second at any other rate.
         let after = |rate: i32, tau: f32| (1.0 - step_of(1.0 / rate as f32, tau)).powi(rate);
         assert!((after(16, 1.2) - after(144, 1.2)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_least_light_of_a_room_is_the_rooms_alone() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        // As inherited, whatever the place and the time: what `by_place` gives, bit for bit.
+        for out in [None, Some(0.0), Some(0.3), Some(0.5), Some(1.0)] {
+            for base in [0.0, 0.03, 0.05] {
+                assert_eq!(floor_in(out, base, None, 1.0), by_place(out, base, 0.8, 4.0, true, LOOKS[0].1).1);
+            }
+        }
+        let low = |out, known| floor_in(out, 0.03, Some(0.008), known);
+        near(low(Some(0.0), 1.0), 0.008);
+        near(low(Some(0.5), 1.0), 0.01425);
+        near(low(Some(1.0), 1.0), 0.015);
+        near(low(None, 1.0), 0.03);
+        // The place just known: no step.
+        near(low(Some(0.0), 0.0), 0.03);
+        // On the way out it never jumps, and off is none inside.
+        near(floor_in(Some(0.0), 0.03, Some(0.0), 1.0), 0.0);
+        let steps: Vec<f32> = (0..=100).map(|n| low(Some(n as f32 / 100.0), 1.0)).collect();
+        assert!(steps.windows(2).all(|w| (w[1] - w[0]).abs() < 4e-4), "{steps:?}");
     }
 
     #[test]

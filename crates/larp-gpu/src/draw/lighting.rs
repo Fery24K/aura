@@ -362,6 +362,36 @@ impl State {
         ran
     }
 
+    /// AURA: after a draw that may be the exposure's or the final pass's (`crate::lighttrace`).
+    pub(super) fn note_light(&self, list: &HostList) {
+        use crate::ambient::exposure;
+        let Some(stage) = crate::pipeline::peek_host_pipeline(self.pipeline as This).and_then(|p| p.stages.last()) else { return };
+        let exposure = stage.shader.hash == exposure::PROGRAM;
+        let pass = if exposure { None } else { crate::lighttrace::final_pass(&stage.shader.hash) };
+        if !exposure && pass.is_none() {
+            return;
+        }
+        let Some(target) = self.targets.first().and_then(|&t| crate::resource::host_resource(t as This)) else { return };
+        let Some(program) = pass else { return exposure::note_texel(list, &target) };
+        // The title's own constants, as far as the processor wrote them: the first of the table's at
+        // 0x80, and the local exposure's in the one at 0x540.
+        let read = |entry: u32, from: u64| -> Option<[f32; 5]> {
+            let t = stage.translated();
+            let u = t.used.iter().find(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table && u.table_offset_dwords == entry)?;
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else { return None };
+            let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(entry) * 4) else { return None };
+            let mut bytes = [0u8; 20];
+            (from + 20 <= u64::from(size) && crate::host::read_into((address + from) as *const u8, &mut bytes))
+                .then(|| std::array::from_fn(|n| f32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])))
+        };
+        let pass = crate::lighttrace::Pass {
+            program,
+            scale: read(32, 0).map_or(f32::NAN, |v| v[0]),
+            local: read(336, 0x3c0).unwrap_or([f32::NAN; 5]),
+        };
+        exposure::note_picture(list, &target, pass);
+    }
+
     /// Before a draw of `p` (`crate::mirror`): the draw that makes a mirror view's material
     /// mask names the image of its surfaces' colour; right before the sky is drawn into its
     /// lit image the light around is added there.

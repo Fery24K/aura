@@ -354,6 +354,9 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
+                if let Ok(t) = &done {
+                    crate::lighttrace::note_choice(&self.hash, &self.container, t.replaced);
+                }
                 if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]

@@ -201,7 +201,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex | Target::IndirectLight | Target::StreetLight | Target::ShadeLook | Target::ShadePart(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::IndirectLight | Target::StreetLight | Target::ShadeLook | Target::ShadePart(_) | Target::RoomFloor => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -281,6 +281,7 @@ fn ours(target: Target, value: Option<f64>) {
                 ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
                 ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
                 ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
+                ScreenEffect::LocalExposure => larp_gpu::shader_cache::ask_local_exposure(kept),
                 ScreenEffect::AimVignette => {}
             }
         }
@@ -294,6 +295,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::StreetLight => larp_gpu::ask_street(value.map(|v| v as u32)),
         Target::ShadeLook => larp_gpu::ask_look(value.map(|v| v as u32)),
         Target::ShadePart(part) => larp_gpu::ask_look_part(part, value.map(|v| v as f32)),
+        Target::RoomFloor => larp_gpu::ask_room_floor(value.map(|v| v as f32)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -319,7 +321,7 @@ fn ours_status(target: Target) -> String {
         | Target::NightFloor
         | Target::StreetLight
         | Target::ShadeLook
-        | Target::ShadePart(_)
+        | Target::ShadePart(_) | Target::RoomFloor
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::Field { .. }
@@ -879,7 +881,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NightFloor
             | Target::StreetLight
             | Target::ShadeLook
-            | Target::ShadePart(_) => None,
+            | Target::ShadePart(_) | Target::RoomFloor => None,
         }
     }
 }
@@ -920,7 +922,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NightFloor
             | Target::StreetLight
             | Target::ShadeLook
-            | Target::ShadePart(_) => {}
+            | Target::ShadePart(_) | Target::RoomFloor => {}
         }
     }
 }

@@ -14,7 +14,9 @@
 //! `LARP_DEPTH_OF_FIELD=0`: the circle of confusion each depth of field program works out is
 //! made 0), and heat haze (`heat_haze`, `LARP_HEAT_HAZE=0`: takes the built-in zero-heat-haze
 //! skip path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze`
-//! while keeping atmospheric in-scattering intact). `larp-gpu`'s `shader_cache` takes them
+//! while keeping atmospheric in-scattering intact), and, larp's own, the composite's local exposure
+//! (`local_exposure`, `LARP_LOCAL_EXPOSURE=0`: the path the title itself takes with none).
+//! `larp-gpu`'s `shader_cache` takes them
 //! from the settings and sets them around each translation ([`with_postfx_strips`]).
 //!
 //! The console code is patched before translation, and only where a program has exactly the
@@ -32,6 +34,8 @@ pub struct Strips {
     pub gradient: bool,
     pub dof: bool,
     pub heat_haze: bool,
+    /// The composite's local exposure ([`local_branch`]).
+    pub local: bool,
 }
 
 impl Strips {
@@ -48,6 +52,7 @@ thread_local! {
             gradient: false,
             dof: false,
             heat_haze: false,
+            local: false,
         })
     };
 }
@@ -111,6 +116,46 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
     })
 }
 
+/// The local exposure's guard in `PS_Composite*_97148495`: `s_buffer_load_dword s[d], _, 0x3c0` ;
+/// `v_mov_b32 gain, 1.0` ; `s_waitcnt` ; `s_cmp_eq_u32 s[d], 0` ; `s_cbranch_scc1 past it`. Taken
+/// always, the gain stays the 1.0 the title gives it with no local exposure; the global exposure, the
+/// bloom and the rest are untouched. The branch's byte offset and what replaces it.
+fn local_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    insns.windows(5).find_map(|w| {
+        let [load, gain, wait, cmp, branch] = w else {
+            return None;
+        };
+        if load.name() != Some("s_buffer_load_dword")
+            || gain.name() != Some("v_mov_b32")
+            || gain.words.first().is_none_or(|w| w & 0x1ff != 0xf2)
+            || wait.name() != Some("s_waitcnt")
+            || cmp.name() != Some("s_cmp_eq_u32")
+            || branch.name() != Some("s_cbranch_scc1")
+        {
+            return None;
+        }
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code, dwords: 1 }),
+            offset: 0x3c0,
+            ..
+        } = load.fields(native.wave64)
+        else {
+            return None;
+        };
+        let Fields::Sop { src, .. } = cmp.fields(native.wave64) else {
+            return None;
+        };
+        let skip = branch.words.first()? & 0xffff;
+        // (forward: past the code it leaves out)
+        (src.as_slice() == [Operand::Scalar { code, dwords: 1 }, Operand::Const(128)] && skip < 0x8000)
+            .then_some((branch.offset, 0xbf82_0000 | skip))
+    })
+}
+
 /// The PostFX composite's screen gradient (the dark screen edges, `LARP_DARK_EDGES=0`,
 /// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
 /// and its bottom by 0.3, with a part the card works out from the picture;
@@ -127,19 +172,33 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// instructions' byte offsets and their replacements, the same multiplies
 /// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
 /// Anything else (not three of each, a product taken twice) is left alone.
+///
+/// larp's own: the variants with a distortion (`PS_Composite*DM*`) load the two in either order
+/// and lerp on the place it moved the pixel to, the pair of registers after v5. Left with the
+/// gradient, they read a grid built without it, and the dark edges came back with the distortion.
 fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
     if native.stage != HwStage::Ps {
         return None;
     }
     let insns = gfx10::decode(&native.code).ok()?;
+    (4..=8).find_map(|x| gradient_muls_at(native, &insns, x))
+}
+
+/// [`find_postfx_gradient_muls`] with the pixel's place in `v[x:x+1]`.
+fn gradient_muls_at(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+    x: u32,
+) -> Option<[(usize, u32); 6]> {
     let load16 = |i: &gfx10::Instruction, at: i32| {
         i.name() == Some("s_buffer_load_dwordx16")
             && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 16, .. }), offset, .. } if offset == at)
     };
-    let start = insns.iter().position(|i| load16(i, 0x290))?;
-    let horizontal = start + insns[start..].iter().position(|i| load16(i, 0x2d0))?;
-    let end = horizontal
-        + insns[horizontal..]
+    let vertical = insns.iter().position(|i| load16(i, 0x290))?;
+    let horizontal = insns.iter().position(|i| load16(i, 0x2d0))?;
+    let (start, loaded) = (vertical.min(horizontal), vertical.max(horizontal));
+    let end = loaded
+        + insns[loaded..]
             .iter()
             .position(|i| i.name() == Some("s_cbranch_scc1"))?;
     let last_writer = |k: usize, r: u32| (start..k).rev().find(|&j| writes_vgpr(&insns[j], r));
@@ -157,19 +216,19 @@ fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]
     };
     let mut firsts: Vec<(usize, u32, u32)> = Vec::new();
     let mut seconds: Vec<(usize, u32, u32, usize)> = Vec::new();
-    for k in horizontal..end {
+    for k in loaded..end {
         let Some((d, s1, s0)) = mul(&insns[k]) else {
             continue;
         };
         let pair = [(s0, s1), (s1, s0)];
         if let Some(&(_, c)) = pair
             .iter()
-            .find(|&&(g, c)| lerp_on(k, g, 5) && !lerp_on(k, c, 5))
+            .find(|&&(g, c)| lerp_on(k, g, x + 1) && !lerp_on(k, c, x + 1))
         {
             firsts.push((k, d, c));
         } else if let Some((a, j)) = pair.iter().find_map(|&(a, h)| {
             let j = last_writer(k, a)?;
-            (lerp_on(k, h, 4) && firsts.iter().any(|f| f.0 == j)).then_some((a, j))
+            (lerp_on(k, h, x) && firsts.iter().any(|f| f.0 == j)).then_some((a, j))
         }) {
             seconds.push((k, d, a, j));
         }
@@ -502,6 +561,9 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if strips.heat_haze {
         out.extend(heat_haze_patch(native));
     }
+    if strips.local {
+        out.extend(local_branch(native));
+    }
     out
 }
 
@@ -564,6 +626,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
             }),
         dof: dof && has(&|p| !dof_clamps(p).is_empty()),
         heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+        local: asked.local && composite && has(&|p| local_branch(p).is_some()),
     }
 }
 
@@ -581,30 +644,35 @@ mod tests {
         gradient: false,
         dof: false,
         heat_haze: false,
+        local: false,
     };
     const GRADIENT: Strips = Strips {
         vignette: false,
         gradient: true,
         dof: false,
         heat_haze: false,
+        local: false,
     };
     const DOF: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: true,
         heat_haze: false,
+        local: false,
     };
     const HEAT_HAZE: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: false,
         heat_haze: true,
+        local: false,
     };
     const ALL: Strips = Strips {
         vignette: true,
         gradient: true,
         dof: true,
         heat_haze: true,
+        local: true,
     };
 
     /// `s_mov_b32 s8, -23.0` ; `v_med3_f32 v1, v2, s8, 23.0` ;
@@ -676,12 +744,16 @@ mod tests {
     /// The composite's gradient: lerps on v5 into v10..13 and on v4 into
     /// v13..16, the colour v0..3 multiplied by both.
     fn composite() -> NativeProgram {
-        let mut words = load(12, 16, 0x290).to_vec();
-        words.extend(load(12, 32, 0x2d0));
+        composite_at([0x290, 0x2d0], 4)
+    }
+
+    fn composite_at(loads: [u32; 2], x: u32) -> NativeProgram {
+        let mut words = load(12, 16, loads[0]).to_vec();
+        words.extend(load(12, 32, loads[1]));
         words.push(WAIT);
         for c in 0..3 {
-            words.push(vop2(43, 10 + c, 20, 5));
-            words.push(vop2(43, 13 + c, 21, 4));
+            words.push(vop2(43, 10 + c, 20, x + 1));
+            words.push(vop2(43, 13 + c, 21, x));
         }
         for c in 0..3 {
             words.push(vop2(7, 30 + c, 10 + c, c));
@@ -754,6 +826,40 @@ mod tests {
             }
             assert_eq!(names(&p, &found), ["v_mul_legacy_f32"; 6]);
         }
+    }
+
+    #[test]
+    fn a_distorted_composites_gradient_is_found_too() {
+        for p in [composite_at([0x290, 0x2d0], 6), composite_at([0x2d0, 0x290], 8)] {
+            assert_eq!(patches(&p, GRADIENT).len(), 6);
+        }
+        // Without one of the loads, or with another place, it is another program.
+        assert!(patches(&composite_at([0x290, 0x290], 4), GRADIENT).is_empty());
+        assert!(patches(&composite_at([0x290, 0x2d0], 9), GRADIENT).is_empty());
+    }
+
+    #[test]
+    fn the_local_exposures_guard_becomes_a_branch_only_when_asked() {
+        const LOCAL: Strips = Strips { local: true, ..GRADIENT };
+        let of = |offset: u32, gain: u32| {
+            // `s_buffer_load_dword s0` ; `v_mov_b32 v14, 1.0` ; the wait ; `s_cmp_eq_u32 s0, 0` ; +73
+            let mut words = load(8, 0, offset).to_vec();
+            words.extend([gain, WAIT, 0xbf06_8000, SCC1 | 73]);
+            words.resize(words.len() + 73, NOP);
+            words.push(ENDPGM);
+            program(HwStage::Ps, &words)
+        };
+        let mut p = of(0x3c0, 0x7e1c_02f2);
+        let original = p.code.clone();
+        with_postfx_strips(Strips { local: false, ..ALL }, || apply(&mut p));
+        assert_eq!(p.code, original);
+        with_postfx_strips(LOCAL, || apply(&mut p));
+        assert_eq!(p.code[20..24], 0xbf82_0049u32.to_le_bytes());
+        assert_eq!((&p.code[..20], &p.code[24..]), (&original[..20], &original[24..]));
+        assert_eq!(gfx10::decode(&p.code).unwrap()[4].name(), Some("s_branch"));
+        // Another constant, or another gain than 1.0.
+        assert!(patches(&of(0x3c4, 0x7e1c_02f2), LOCAL).is_empty());
+        assert!(patches(&of(0x3c0, 0x7e1c_0280), LOCAL).is_empty());
     }
 
     #[test]

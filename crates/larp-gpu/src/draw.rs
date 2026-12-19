@@ -7573,7 +7573,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.note_exposure(list);
+            self.note_exposure(list, vertices);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7703,16 +7703,12 @@ impl State {
         true
     }
 
-    /// AURA: after a draw: the exposure's is read back for the log.
+    /// AURA: after a draw of `count` vertices: the exposure's, and the final pass's, are read back for
+    /// the log and the light trace.
     #[inline(always)]
-    fn note_exposure(&self, list: &HostList) {
-        if crate::ambient::exposure::wanted()
-            && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
-            && p.stages.last().is_some_and(|s| s.shader.hash == crate::ambient::exposure::PROGRAM)
-            && let Some(&target) = self.targets.first()
-            && let Some(target) = crate::resource::host_resource(target as This)
-        {
-            crate::ambient::exposure::note_texel(list, &target);
+    fn note_exposure(&self, list: &HostList, count: u32) {
+        if crate::ambient::exposure::wanted(count) {
+            self.note_light(list);
         }
     }
 
@@ -7767,7 +7763,7 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
-            self.note_exposure(list);
+            self.note_exposure(list, indices);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
