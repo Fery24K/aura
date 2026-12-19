@@ -1329,9 +1329,11 @@ struct AlignedU64(AtomicU64);
 /// The order of every copy queued, across the feed and its shards.
 static SEQ: AlignedU64 = AlignedU64(AtomicU64::new(0));
 
+/// Taken before the copy's bytes are read: whoever gets a later number then
+/// also sees what was written to title memory ahead of every earlier one.
 #[inline]
 fn next_seq() -> u64 {
-    SEQ.0.fetch_add(1, Ordering::Relaxed)
+    SEQ.0.fetch_add(1, Ordering::AcqRel)
 }
 
 /// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
@@ -1778,13 +1780,31 @@ impl Shard {
     /// scratch is full the caller stages it without dropping that lock.
     #[inline]
     fn snapshot(&mut self, index: usize, start: usize, from: usize, len: usize, event: Event) -> bool {
+        self.snapshot_with(index, start, from, len, event, |scratch| append_taken(scratch, from, len))
+    }
+
+    /// [`Shard::snapshot`] with the read of the title's bytes given: it appends
+    /// `len` bytes to the scratch and returns where they begin.
+    #[inline]
+    fn snapshot_with(
+        &mut self,
+        index: usize,
+        start: usize,
+        from: usize,
+        len: usize,
+        event: Event,
+        append: impl FnOnce(&mut Vec<u8>) -> usize,
+    ) -> bool {
         debug_assert!(len <= SMALL_MAX);
         if self.scratch.len() + len > SHARD_SCRATCH_CAP {
             return false;
         }
-        let scratch_off = append_taken(&mut self.scratch, from, len);
-        let at = (from - start) as u64;
+        // Numbered before the bytes are read, as large copies are: one that
+        // reads bytes from before another thread's write has the lower number.
         let seq = next_seq();
+        let scratch_off = append(&mut self.scratch);
+        debug_assert_eq!(scratch_off + len, self.scratch.len());
+        let at = (from - start) as u64;
         self.pending_min_at = self.pending_min_at.min(at);
         self.pending_max_end = self.pending_max_end.max(at + len as u64);
         self.pending_small.push(ShardedSmallWrite {
@@ -2419,6 +2439,37 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
+/// The way of an announcement of `[address, end)`: `None` when it lies outside
+/// the published range or `sharded` (given that range) took it, otherwise the
+/// feed's lock from `lock`.
+///
+/// [`fill`] publishes the range under that lock, so one found unpublished is
+/// looked at again once the lock is held. If the fill finished in between,
+/// other threads announce through their shards already, and the feed's way
+/// would number this one's bytes only when they are flushed: after newer bytes
+/// a shard numbered meanwhile. It starts over instead, as if it came now.
+#[inline]
+fn route<G>(
+    range: &[AtomicU64; 2],
+    address: usize,
+    end: usize,
+    mut sharded: impl FnMut(usize, usize) -> bool,
+    mut lock: impl FnMut() -> G,
+) -> Option<G> {
+    loop {
+        let (start, stop) = published_range(range);
+        // Outside the heap, once its range is known: no lock.
+        if stop != 0 && (address >= stop || end <= start || sharded(start, stop)) {
+            return None;
+        }
+        let held = lock();
+        if stop != 0 || published_range(range).1 == 0 {
+            return Some(held);
+        }
+        drop(held);
+    }
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -2438,15 +2489,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = published_range(&RANGE);
-    if stop != 0 && (address >= stop || end <= start) {
-        return;
-    }
     // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
-    if stop != 0 && written_sharded(address, end, start, stop, event) {
+    let sharded = |start, stop| written_sharded(address, end, start, stop, event);
+    let Some(held) = route(&RANGE, address, end, sharded, feed) else {
         return;
-    }
+    };
+    let mut first = Some(held);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -2456,7 +2504,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
     let mut in_place = InPlace::new();
     loop {
-        let mut feed = feed();
+        let mut feed = first.take().unwrap_or_else(feed);
         let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
@@ -4602,6 +4650,205 @@ mod coalesce_tests {
             gpu[b.start as usize..b.end as usize].copy_from_slice(&out);
         }
         assert_eq!(gpu, expected);
+    }
+
+    /// Announces title bytes `[at, at + len)` through shard `index`.
+    fn announce(shards: &mut [Shard], index: usize, title: &[u8], at: usize, len: usize) {
+        let base = title.as_ptr() as usize;
+        assert!(shards[index].snapshot(index, base, base + at, len, Event::WriteBack));
+    }
+
+    /// A large copy of `bytes` to `at`, numbered now.
+    fn large(arena: &mut TestArena, at: usize, bytes: &[u8]) -> Queued {
+        let room = bytes.len().next_multiple_of(16);
+        let ChunkCut { index, offset, arena: id, data } = arena.cut(room).unwrap();
+        for (dst, byte) in data.iter_mut().zip(bytes) {
+            dst.write(*byte);
+        }
+        arena.taken(id, 0);
+        Queued {
+            seq: next_seq(),
+            source: Upload::Chunk(index),
+            offset,
+            arena: id,
+            at: at as u64,
+            len: bytes.len() as u64,
+            pieces: 1,
+            room: room as u64,
+        }
+    }
+
+    /// Every small write of `shards`, coalesced as a submission does.
+    fn drain<'a>(shards: impl Iterator<Item = &'a mut Shard>, arena: &mut TestArena, queued: &mut Vec<Queued>) {
+        let (mut writes, mut scratches) = (Vec::new(), Vec::new());
+        for shard in shards {
+            writes.append(&mut shard.pending_small);
+            scratches.push(std::mem::take(&mut shard.scratch));
+        }
+        flush_sharded_batch(&mut writes, &scratches, 0, &[], 0, 7, arena, &mut Vec::new(), &mut Vec::new(), queued);
+    }
+
+    /// The copies of one submission, applied to `card` by their numbers.
+    fn apply(arena: &TestArena, queued: &mut [Queued], card: &mut [u8]) {
+        queued.sort_unstable_by_key(|q| q.seq);
+        for q in queued {
+            card[q.at as usize..(q.at + q.len) as usize].copy_from_slice(&arena.contents(q));
+        }
+    }
+
+    /// Another thread writes and announces the same bytes just after this
+    /// announcement has read them: the newer bytes must have the later number.
+    #[test]
+    fn a_write_announced_while_a_snapshot_reads_is_numbered_after_it() {
+        let mut title = vec![1u8; 16];
+        let base = title.as_ptr() as usize;
+        let [mut old, mut new] = [Shard::new(), Shard::new()];
+        assert!(old.snapshot_with(0, base, base, 16, Event::WriteBack, |scratch| {
+            scratch.extend_from_slice(&title);
+            title.fill(2);
+            assert!(new.snapshot(1, base, base, 16, Event::WriteBack));
+            0
+        }));
+        assert!(old.pending_small[0].seq < new.pending_small[0].seq);
+        let (mut queued, mut arena, mut card) = (Vec::new(), TestArena::default(), [0; 16]);
+        drain([&mut old, &mut new].into_iter(), &mut arena, &mut queued);
+        apply(&arena, &mut queued, &mut card);
+        assert_eq!(card, [2; 16]);
+    }
+
+    /// A worker finds the range unpublished, and the fill finishes before it
+    /// gets the feed's lock. It must not take its bytes there, unnumbered,
+    /// while another thread announces newer ones through a shard.
+    #[test]
+    fn bytes_announced_across_the_first_fill_never_beat_a_newer_shard_write() {
+        let mut title = vec![1u8; 64];
+        let base = title.as_ptr() as usize;
+        let range = [AtomicU64::new(0), AtomicU64::new(0)];
+        let feed = Mutex::new(());
+        let mut shards = [Shard::new(), Shard::new()];
+        let mut looks = 0;
+        let held = route(
+            &range,
+            base,
+            base + 16,
+            |start, stop| {
+                assert_eq!((start, stop), (base, base + 64));
+                assert!(feed.try_lock().is_ok(), "a shard is taken with the feed's lock let go");
+                announce(&mut shards, 0, &title, 0, 16);
+                true
+            },
+            || {
+                looks += 1;
+                let held = feed.lock().unwrap();
+                range[0].store(base as u64, Ordering::Release);
+                range[1].store(base as u64 + 64, Ordering::Release);
+                held
+            },
+        );
+        // The feed's way: the bytes are taken now, numbered by the cut.
+        let unnumbered = held.map(|_held| title[..16].to_vec());
+        assert_eq!(looks, 1);
+        title[..16].fill(2);
+        announce(&mut shards, 1, &title, 0, 16);
+
+        let (mut queued, mut arena) = (Vec::new(), TestArena::default());
+        if let Some(bytes) = unnumbered {
+            queued.push(large(&mut arena, 0, &bytes));
+        }
+        drain(shards.iter_mut(), &mut arena, &mut queued);
+        let mut card = vec![0; 64];
+        apply(&arena, &mut queued, &mut card);
+        assert_eq!(card[..16], [2; 16]);
+    }
+
+    #[test]
+    fn an_announcement_takes_the_feeds_way_before_the_fill_and_with_the_shards_off() {
+        let range = [AtomicU64::new(0), AtomicU64::new(0)];
+        // Nothing published, also not once the lock is held: dropped and counted there.
+        assert_eq!(route(&range, 100, 116, |_, _| panic!("no range yet"), || 1), Some(1));
+        // Published on the way to the lock, with the shards off: asked once, then the lock again.
+        let (mut asked, mut locked) = (0, 0);
+        let publish = || {
+            range[0].store(96, Ordering::Release);
+            range[1].store(200, Ordering::Release);
+            locked += 1;
+            locked
+        };
+        let off = |_, _| {
+            asked += 1;
+            false
+        };
+        assert_eq!(route(&range, 100, 116, off, publish), Some(2));
+        assert_eq!((asked, locked), (1, 2));
+        // Outside the range, it is nobody's.
+        for (address, end) in [(80, 96), (200, 216)] {
+            assert_eq!(route(&range, address, end, |_, _| panic!("outside"), || panic!("outside")), None::<()>);
+        }
+    }
+
+    /// Threads write one title word and announce it through shards of their
+    /// own while submissions are cut. Each announcement carries the word as it
+    /// is then, so the last one applied must hold its last value. The word
+    /// leads a long snapshot, which holds the moment between reading it and
+    /// queuing it open.
+    #[test]
+    fn concurrent_snapshots_never_leave_older_bytes_on_the_card() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 4000;
+        let memory: Vec<AtomicU64> = (0..SMALL_MAX / 8).map(|_| AtomicU64::new(0)).collect();
+        let title = &memory[0];
+        let base = title.as_ptr() as usize;
+        let shards: [Mutex<Shard>; THREADS] = std::array::from_fn(|_| Mutex::new(Shard::new()));
+        let busy = std::sync::atomic::AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(THREADS + 1);
+        // Told after the threads are done: a panic here would leave them
+        // waiting for the next round.
+        let mut stale = 0;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (memory, shards, busy, start) = (&memory, &shards, &busy, &start);
+                s.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        for _ in 0..3 {
+                            title.fetch_add(1, Ordering::Relaxed);
+                            let mut shard = shards[t].lock().unwrap();
+                            // Word by word: the other threads are writing the first.
+                            assert!(shard.snapshot_with(t, base, base, SMALL_MAX, Event::WriteBack, |scratch| {
+                                let off = scratch.len();
+                                for word in memory {
+                                    scratch.extend_from_slice(&word.load(Ordering::Relaxed).to_ne_bytes());
+                                }
+                                off
+                            }));
+                        }
+                        busy.fetch_sub(1, Ordering::Release);
+                        start.wait();
+                    }
+                });
+            }
+            for _ in 0..ROUNDS {
+                busy.store(THREADS, Ordering::Relaxed);
+                start.wait();
+                let mut card = [0u8; SMALL_MAX];
+                loop {
+                    let last = busy.load(Ordering::Acquire) == 0;
+                    let (mut queued, mut arena) = (Vec::new(), TestArena::default());
+                    // All shards held at once, as a submission's cut does.
+                    let mut held = shards.each_ref().map(|shard| shard.lock().unwrap());
+                    drain(held.iter_mut().map(|shard| &mut **shard), &mut arena, &mut queued);
+                    drop(held);
+                    apply(&arena, &mut queued, &mut card);
+                    if last {
+                        break;
+                    }
+                }
+                let word = u64::from_ne_bytes(card[..8].try_into().unwrap());
+                stale += usize::from(word != title.load(Ordering::Relaxed));
+                start.wait();
+            }
+        });
+        assert_eq!(stale, 0, "rounds of {ROUNDS} that ended with older bytes");
     }
 }
 
