@@ -83,6 +83,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
+    "LARP_LIGHT_TRACE",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
@@ -481,7 +482,7 @@ impl Parts {
         part(&self.exe);
         part(&self.translation);
         let postfx = self.postfx;
-        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
+        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze, postfx.local].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
@@ -658,7 +659,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -666,6 +667,7 @@ mod tests {
             ("vignette left out", |p| p.postfx.vignette = true),
             ("dark edges left out", |p| p.postfx.gradient = true),
             ("heat haze left out", |p| p.postfx.heat_haze = true),
+            ("local exposure left out", |p| p.postfx.local = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
@@ -693,7 +695,7 @@ mod tests {
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LIGHT_TRACE",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
