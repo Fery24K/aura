@@ -7706,7 +7706,7 @@ impl State {
     /// AURA: after a draw of `count` vertices: the exposure's, and the final pass's, are read back for
     /// the log and the light trace.
     #[inline(always)]
-    fn note_exposure(&self, list: &HostList, count: u32) {
+    fn note_exposure(&mut self, list: &HostList, count: u32) {
         if crate::ambient::exposure::wanted(count) {
             self.note_light(list);
         }

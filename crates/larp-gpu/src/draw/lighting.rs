@@ -243,7 +243,7 @@ impl State {
                     && of.Format.0 == R11G11B10_FLOAT
                     && crate::ambient::spread_water(
                         list,
-                        &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height] },
+                        &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height], exposed: Err("not asked for") },
                     )
             });
         }
@@ -301,7 +301,7 @@ impl State {
                 && of.Format.0 == R11G11B10_FLOAT
                 && crate::ambient::without_depth(
                     list,
-                    &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height] },
+                    &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height], exposed: Err("not asked for") },
                 )
         };
         // The light around in every texel of the rays' image, whatever depth the tables hold
@@ -350,10 +350,17 @@ impl State {
             }
             return false;
         }
+        let exposed = if role == Role::Resolve {
+            let found = p.stages.first().ok_or("no program").and_then(|s| self.exposed(list, s, crate::ambient::EXPOSED, true));
+            crate::ambient::exposure::note_resolve(found.map(|f| f.1));
+            found.map(|f| f.0)
+        } else {
+            Err("not asked for")
+        };
         let ran = crate::ambient::after(
             list,
             role,
-            &Views { image, depth, size: [of.Width as u32, of.Height], slices: u32::from(of.DepthOrArraySize), depth_size: [seen.Width as u32, seen.Height] },
+            &Views { image, depth, size: [of.Width as u32, of.Height], slices: u32::from(of.DepthOrArraySize), depth_size: [seen.Width as u32, seen.Height], exposed },
         );
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
@@ -362,8 +369,34 @@ impl State {
         ran
     }
 
+    /// AURA: the buffer with one over the title's pre-exposure and the pre-exposure that `stage` reads at dword
+    /// `offset` of the frame's table: where it is on the card and in the title's memory, or why it is not known.
+    /// (A structure of 16 bytes, so a shader resource and no constant buffer, which is what v13 looked for.)
+    fn exposed(&self, list: &HostList, stage: &crate::pipeline::host::Stage, offset: u32, compute: bool) -> Result<(u64, u64), &'static str> {
+        const BYTES: u64 = 16;
+        let u = stage
+            .translated()
+            .used
+            .iter()
+            .find(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.table_offset_dwords == offset && u.dwords == 4 && u64::from(u.stride) == BYTES)
+            .ok_or("the program has no such buffer")?;
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else { return Err("its table is not set") };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4).ok_or("its table has no view there")?;
+        let (copy, address, len) = crate::descriptor::host::buffer_copy(&view).ok_or("its buffer is not on the card")?;
+        if len < BYTES || copy.left(address) < BYTES {
+            return Err("its buffer is too short");
+        }
+        let gpu = copy.gpu(address);
+        if gpu % 4 != 0 {
+            return Err("its buffer is not on four bytes");
+        }
+        // As the program's own bind asked for it a moment ago: held by the list, and brought up to date with it.
+        copy.refresh(list, address, BYTES, crate::askwhy::Ask::sized(crate::askwhy::Who::TableSrv, BYTES));
+        Ok((gpu, address))
+    }
+
     /// AURA: after a draw that may be the exposure's or the final pass's (`crate::lighttrace`).
-    pub(super) fn note_light(&self, list: &HostList) {
+    pub(super) fn note_light(&mut self, list: &HostList) {
         use crate::ambient::exposure;
         let Some(stage) = crate::pipeline::peek_host_pipeline(self.pipeline as This).and_then(|p| p.stages.last()) else { return };
         let exposure = stage.shader.hash == exposure::PROGRAM;
@@ -373,8 +406,8 @@ impl State {
         }
         let Some(target) = self.targets.first().and_then(|&t| crate::resource::host_resource(t as This)) else { return };
         let Some(program) = pass else { return exposure::note_texel(list, &target) };
-        // The title's own constants, as far as the processor wrote them: the first of the table's at
-        // 0x80, and the local exposure's in the one at 0x540.
+        // The title's own constants, as far as the processor wrote them: the local exposure's in the one at
+        // 0x540. (What is at 0x80 is no constant buffer: `exposed`.)
         let read = |entry: u32, from: u64| -> Option<[f32; 5]> {
             let t = stage.translated();
             let u = t.used.iter().find(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table && u.table_offset_dwords == entry)?;
@@ -384,12 +417,12 @@ impl State {
             (from + 20 <= u64::from(size) && crate::host::read_into((address + from) as *const u8, &mut bytes))
                 .then(|| std::array::from_fn(|n| f32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])))
         };
-        let pass = crate::lighttrace::Pass {
-            program,
-            scale: read(32, 0).map_or(f32::NAN, |v| v[0]),
-            local: read(336, 0x3c0).unwrap_or([f32::NAN; 5]),
-        };
+        let pass = crate::lighttrace::Pass { program, local: read(336, 0x3c0).unwrap_or([f32::NAN; 5]) };
+        let exposed = self.exposed(list, stage, crate::ambient::EXPOSED_FINAL, false);
         exposure::note_picture(list, &target, pass);
+        if exposure::note_final(list, exposed) {
+            self.host_compute_lost();
+        }
     }
 
     /// Before a draw of `p` (`crate::mirror`): the draw that makes a mirror view's material
@@ -401,7 +434,7 @@ impl State {
             crate::mirror::Part::Mask => self.mirror_colour(p),
             crate::mirror::Part::Sky => {
                 if self.mirror_light(list) {
-                    self.after_foreign(list);
+                    self.host_compute_lost();
                 }
             }
         }

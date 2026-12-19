@@ -176,6 +176,10 @@ fn is_miss(container: &[u8], miss: Text) -> bool {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+/// AURA: where the resolve reads the pre-exposure it stores that light with, in the frame's table, and where
+/// the final pass reads the one it divides by ([`units`]).
+pub(crate) const EXPOSED: u32 = 184;
+pub(crate) const EXPOSED_FINAL: u32 = 32;
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the alpha layer's spatial filter writes the light of transparent surfaces and
@@ -760,6 +764,12 @@ pub fn ask_room_floor(value: Option<f32>) {
 /// comes in over the first second a place is known (the grid is made after the first frames, and a
 /// room would go dark at once).
 fn room_floor(outdoors: Option<f32>) -> f32 {
+    let (chosen, known) = room_known(outdoors);
+    floor_in(outdoors, floor(), chosen, known)
+}
+
+/// The menu's choice for rooms, and how far the place is known.
+fn room_known(outdoors: Option<f32>) -> (Option<f32>, f32) {
     static KNOWN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut since = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = if outdoors.is_some() {
@@ -768,7 +778,14 @@ fn room_floor(outdoors: Option<f32>) -> f32 {
         *since = None;
         0.0
     };
-    floor_in(outdoors, floor(), Some(f32::from_bits(ROOM_FLOOR.load(AtomicOrdering::Relaxed))).filter(|v| v.is_finite()), known)
+    (Some(f32::from_bits(ROOM_FLOOR.load(AtomicOrdering::Relaxed))).filter(|v| v.is_finite()), known)
+}
+
+/// The part of [`floor_in`] that is a room's own: all of it in a room that is known, none in a street or
+/// where the place is not known yet. Only it goes with the pre-exposure, so a street stays as it was.
+fn floor_inside(outdoors: Option<f32>, base: f32, chosen: Option<f32>, known: f32) -> f32 {
+    let Some(out) = outdoors.map(|o| o.clamp(0.0, 1.0)) else { return 0.0 };
+    known.clamp(0.0, 1.0) * (1.0 - out * out * (3.0 - 2.0 * out)) * chosen.unwrap_or(base) * (1.0 - 0.5 * out)
 }
 
 /// [`room_floor`]: `base` the inherited one, `chosen` the menu's, `known` how far it has come in. In a
@@ -777,6 +794,149 @@ fn floor_in(outdoors: Option<f32>, base: f32, chosen: Option<f32>, known: f32) -
     let Some(out) = outdoors else { return base };
     let inside = known * (1.0 - out * out * (3.0 - 2.0 * out));
     chosen.map_or(base, |c| base + (c - base) * inside) * (1.0 - 0.5 * out)
+}
+
+/// AURA: the unit of the least light of a room (F10, `Room light units`).
+///
+/// The title keeps its picture, and the image of the indirect light `raise` writes to, as the light times
+/// a pre-exposure, and its final pass divides by it. Its temporal resolve reads the two numbers (one over it,
+/// and it) from a buffer, and multiplies by the second as it stores: the estimate, made of the picture, has it
+/// in it, a fixed 0.03 has not, so the room's dark parts jumped each time the pre-exposure did. With `new`
+/// that part of the least light is `lowest * P / P_REF`, `P` read by the shader from the buffer the title's
+/// program before it in the same list just read: no frame of delay to be had.
+///
+/// `P_REF` is the pre-exposure at which the room is as bright as with `v13`: the one of the place in view
+/// when the marker (F9) was first pressed in a session with `v13` chosen. Without it, and wherever the
+/// buffer does not read as it should, the light is v13's.
+pub(crate) mod units {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// The reference's bits; 0: none.
+    static REFERENCE: AtomicU32 = AtomicU32::new(0);
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    /// Frames still to read well before the reading is used: at the start, and again after one that was not.
+    static PROBATION: AtomicU32 = AtomicU32::new(PROVEN);
+    const PROVEN: u32 = 30;
+
+    /// What the last `raise` was given, for the frame's record.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct Asked {
+        pub(crate) serial: u32,
+        pub(crate) new: bool,
+        /// What the light's unit is: `new`, or why it is v13's.
+        pub(crate) state: &'static str,
+        pub(crate) lowest: f32,
+        pub(crate) inside: f32,
+        pub(crate) reference: f32,
+        /// How far the place is known, 0 to 1.
+        pub(crate) known: f32,
+    }
+    /// The last passes' (more than there are frames in flight).
+    static ASKED: Mutex<std::collections::VecDeque<Asked>> = Mutex::new(std::collections::VecDeque::new());
+
+    fn last() -> Option<Asked> {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).back().copied()
+    }
+
+    /// What the pass of the number `serial`, as the card gave it back, was given.
+    pub(crate) fn asked(serial: f32) -> Option<Asked> {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|a| a.serial as f32 == serial).copied()
+    }
+
+    pub(crate) fn chosen_new() -> bool {
+        NEW.load(Relaxed)
+    }
+
+    /// `LARP_ROOM_LIGHT_REF=<file>`: where the reference is kept between sessions.
+    fn file() -> Option<&'static std::path::PathBuf> {
+        static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        FILE.get_or_init(|| std::env::var_os("LARP_ROOM_LIGHT_REF").filter(|f| !f.is_empty()).map(Into::into)).as_ref()
+    }
+
+    pub(super) fn parse(text: &str) -> Option<f32> {
+        text.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (1e-7..=1e7).contains(v))
+    }
+
+    pub(super) fn reference() -> Option<f32> {
+        static READ: std::sync::Once = std::sync::Once::new();
+        READ.call_once(|| {
+            if let Some(v) = file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| parse(&t)) {
+                tracing::info!(p_ref = v, "room light units: the reference of an earlier session");
+                REFERENCE.store(v.to_bits(), Relaxed);
+            }
+        });
+        Some(f32::from_bits(REFERENCE.load(Relaxed))).filter(|v| *v > 0.0)
+    }
+
+    pub(super) fn set_reference(v: f32) {
+        REFERENCE.store(v.to_bits(), Relaxed);
+        if let Some(f) = file()
+            && let Err(e) = std::fs::write(f, format!("{v:?}\n"))
+        {
+            tracing::warn!(error = %e, "room light units: the reference is not kept for the next session");
+        }
+    }
+
+    /// The menu's choice: 1 new, else v13's.
+    pub fn ask(choice: Option<u32>) {
+        let new = choice == Some(1);
+        if NEW.swap(new, Relaxed) != new {
+            tracing::info!(units = if new { "new" } else { "v13" }, "room light units: changed");
+        }
+    }
+
+    /// Whether the last reading was in order (`raise`'s word for it).
+    pub(super) fn read(well: bool) {
+        if well {
+            let _ = PROBATION.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        } else {
+            PROBATION.store(PROVEN, Relaxed);
+        }
+    }
+
+    /// What the light's unit is, of what is asked and what there is.
+    pub(super) fn state(new: bool, stabilized: bool, exposed: Option<&'static str>, proven: bool, reference: Option<f32>, inside: f32) -> &'static str {
+        match () {
+            _ if !new => "v13",
+            _ if !stabilized => "indirect light is not stabilized",
+            _ if exposed.is_some() => exposed.unwrap_or_default(),
+            _ if !proven => "reading not proven yet",
+            _ if reference.is_none() => "no reference yet",
+            _ if inside <= 0.0 => "not in a room",
+            _ => "new",
+        }
+    }
+
+    /// The shader's constants for this pass of `raise`, noted for the log.
+    pub(super) fn words(outdoors: Option<f32>, lowest: f32, exposed: Result<u64, &'static str>, adds: bool) -> [u32; 4] {
+        let (chosen, known) = room_known(outdoors);
+        let inside = if adds { floor_inside(outdoors, floor(), chosen, known) } else { 0.0 };
+        let new = chosen_new();
+        let state = state(new, estimator() == Estimator::Stabilized, exposed.err(), PROBATION.load(Relaxed) == 0, reference(), inside);
+        let used = if state == "new" { reference().unwrap_or(0.0) } else { 0.0 };
+        // (A float holds it whole to 2^24.)
+        let serial = SERIAL.fetch_add(1, Relaxed).wrapping_add(1) & 0xff_ffff;
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.len() >= 64 {
+            asked.pop_front();
+        }
+        asked.push_back(Asked { serial, new, state, lowest, inside, reference: reference().unwrap_or(0.0), known });
+        drop(asked);
+        [inside.to_bits(), used.to_bits(), u32::from(exposed.is_ok()), (serial as f32).to_bits()]
+    }
+
+    /// For the menu: what is in use.
+    pub fn status() -> String {
+        match (chosen_new(), last(), reference()) {
+            (true, Some(a), _) if a.state == "new" => "in use: new".to_owned(),
+            (_, _, None) => "new needs its reference: with v13, look at the room as you like it and press F9".to_owned(),
+            (true, Some(a), _) => format!("in use: v13 ({})", a.state),
+            (true, None, _) => "in use: v13 (no room drawn yet)".to_owned(),
+            (false, ..) => "in use: v13; the reference for new is set".to_owned(),
+        }
+    }
 }
 
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
@@ -845,7 +1005,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=34, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=38, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), SRV(t1)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -874,8 +1034,15 @@ cbuffer Set : register(b0) {
     float back; float top; float up; float down;
     float leap; float seconds; float sky_cap; float open_sky;
     float crease; float by_room;
+    // AURA: the least light in the scene's own unit ([`units`]): the part of `lowest` that is a room's
+    // (0: `lowest` as it stands), the pre-exposure it was judged at, bit 0 whether `exposed` is there,
+    // and the number of this pass, for the log
+    float inside; float reference; uint units; float serial;
 };
 Texture2D<float> depth : register(t0);
+// One over the title's pre-exposure and the pre-exposure: what its program just before this one made the
+// image we write to with.
+ByteAddressBuffer exposed : register(t1);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on per-sample feedback records at
 // each of the 25 places of a cell the keep reads (once > 0: x share, y valid;
@@ -900,6 +1067,13 @@ Texture2D<float> depth : register(t0);
 // what moves the street's light: 0 nothing (too little is far away), 1 by the second, 2 another hour,
 // 3 held under a roof, 4 v11's rule.
 #define RULE (OUTDOORS + 8)
+// AURA: one over the pre-exposure and the pre-exposure as `raise` read them, the least light it used
+// (of a texel with nothing over it) and what it made of the two ([`UNITS_SAID`]);
+#define UNITS (OUTDOORS + 9)
+// the number of that pass, and the least light's factor;
+#define UNITS_OF (OUTDOORS + 10)
+// the same two numbers as the final pass is given them.
+#define FINAL (OUTDOORS + 11)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -917,6 +1091,24 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define ROOM_LEAST 0.5
 // AURA: no number, or past all of them. By its bits: the compiler may take `isnan` for false.
 bool bad(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u); }
+// AURA: the least light where there is none other. The image `raise` writes to is the title's, whose
+// every number is the light times its pre-exposure; a fixed number in it is divided by that in the final
+// pass and jumped with it. So a room's part of it goes with the pre-exposure. Whatever cannot be one
+// (its two numbers are each other's inverse) leaves it as it was, never at nothing.
+// In `said`: 0 not there, 1 in order, 2 no number over 0, 3 not each other's inverse, 4 the factor is out of bounds.
+float least_light(out float2 two, out float factor, out float said) {
+    two = 0.0; factor = 1.0; said = 0.0;
+    if ((units & 1u) == 0u) return lowest;
+    two = asfloat(exposed.Load2(0));
+    if (bad(two.xyy) || two.x <= 0.0 || two.y <= 0.0) { said = 2.0; return lowest; }
+    if (abs(two.x * two.y - 1.0) > 0.02) { said = 3.0; return lowest; }
+    said = 1.0;
+    if (reference <= 0.0) return lowest;
+    float by = two.y / reference;
+    if (by < 1.0 / 4096.0 || by > 4096.0) { said = 4.0; return lowest; }
+    factor = by;
+    return max(lowest - inside, 0.0) + inside * by;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -1197,6 +1389,15 @@ void mean(uint thread : SV_GroupIndex) {
 }
 #endif
 
+#ifdef NOTE
+// The two numbers the final pass is given, for the log.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void note_final(uint3 at : SV_DispatchThreadID) {
+    cells[FINAL] = float4(asfloat(exposed.Load2(0)), 1.0, 0.0);
+}
+#endif
+
 #ifdef PLACE
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
@@ -1455,6 +1656,12 @@ bool lone(float a, float c, float b) {
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    float2 two; float factor, said;
+    float least_here = least_light(two, factor, said);
+    if (all(at.xy == 0)) {
+        cells[UNITS] = float4(two, least_here, said);
+        cells[UNITS_OF] = float4(serial, factor, 0.0, 0.0);
+    }
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -1523,7 +1730,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     float3 street = cells[OUTDOORS].rgb * sky_share;
     if (by_room > 0.0) street *= clamp(by_room * dot(cells[CELLS].rgb, LUMA) / max(dot(street, LUMA), 1e-9), ROOM_LEAST, 1.0);
-    found = max(found, max(street, lowest) * open);
+    found = max(found, max(street, least_here) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -1578,7 +1785,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 34;
+const WORDS: usize = 38;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 const SKY_SHARE: usize = 14;
@@ -1586,12 +1793,14 @@ const LOWEST: usize = 15;
 const HOLD_BY: usize = 16;
 const STREET_AT: usize = 24;
 const LOOK_AT: usize = 32;
+/// `inside`, `reference`, `units` and `serial`.
+const UNITS_AT: usize = 34;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 // The last eight: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN` and `RULE` in the shaders.
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + KEPT) * 16;
-const KEPT: u64 = 8;
+const KEPT: u64 = 11;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1623,6 +1832,8 @@ struct Pass {
     bound: Option<ID3D12PipelineState>,
     /// As `bound`.
     spread: Option<ID3D12PipelineState>,
+    /// As `bound`: the final pass's numbers for the log.
+    note: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -1666,6 +1877,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let spread = pipeline("SPREAD", s!("spread"))
         .inspect_err(|e| tracing::warn!(error = %e, "the water's reflections keep their empty edges"))
         .ok();
+    let note = pipeline("NOTE", s!("note_final"))
+        .inspect_err(|e| tracing::warn!(error = %e, "the final pass's pre-exposure is not in the light trace"))
+        .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1679,6 +1893,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         bound,
         spread,
+        note,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -1895,6 +2110,9 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// AURA, for [`Role::Resolve`]: where on the card the pre-exposure is that the title's program just
+    /// made the image with, or why it is not known ([`units`]).
+    pub(crate) exposed: Result<u64, &'static str>,
 }
 
 /// What came of a dispatch the diffuse stand-ins follow, for the line every ten seconds
@@ -2107,6 +2325,7 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(5, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(pso);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -2118,7 +2337,7 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
 /// its EV now and the EV it goes to; the rest is what `mean` keeps ([`KEPT`]).
 pub(crate) mod exposure {
     use super::*;
-    use crate::lighttrace::{Config, DayNight, Done, Pass, Pending, Piece, Recorder, Ring, SLOTS, Sample, sky_of};
+    use crate::lighttrace::{Config, DayNight, Done, Pass, Pending, Piece, Recorder, Ring, SLOTS, Sample, Units, sky_of};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
 
@@ -2129,6 +2348,7 @@ pub(crate) mod exposure {
     const KEPT_BYTES: u64 = KEPT * 16;
     pub(super) const MARK_AT: u64 = 256;
     const TEXEL_AT: u64 = 512;
+    const FINAL_AT: u64 = 528;
     const ROWS_AT: u64 = 1024;
     const ROW_BYTES: u64 = 32768;
     /// Where the rows are, in hundredths of the picture's height (clear of the map and of the help's text).
@@ -2276,6 +2496,92 @@ pub(crate) mod exposure {
         COPIED.fetch_add(1, Relaxed);
     }
 
+    /// Where the resolve's pre-exposure is in the title's memory, this frame's.
+    static RESOLVED: AtomicU64 = AtomicU64::new(0);
+    /// What the title gave an upscaler since the last frame, as it came (NaN: it called none).
+    static UPSCALER: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+
+    pub(crate) fn note_resolve(address: Result<u64, &'static str>) {
+        RESOLVED.store(address.unwrap_or(0), Relaxed);
+    }
+
+    pub(crate) fn note_upscaler(pre_exposure: f32) {
+        UPSCALER.store(pre_exposure.to_bits(), Relaxed);
+    }
+
+    /// The numbers of the cells from row `first` on, copied to `to` in the read-back buffer.
+    fn copy_cells(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, to: u64, cells: &ID3D12Resource, first: u64, bytes: u64) {
+        let moved = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed for the call, not released.
+                    pResource: unsafe { std::mem::transmute_copy(cells) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+            ..Default::default()
+        };
+        // SAFETY: an open list; the cells are in the unordered access state the passes leave.
+        unsafe {
+            list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(back, to, cells, first, bytes);
+            list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+    }
+
+    /// The two numbers at `gpu` into the cells.
+    ///
+    /// # Safety
+    /// An open list; `gpu` names eight bytes or more that can be read as a shader resource.
+    pub(super) unsafe fn note_numbers(l: &ID3D12GraphicsCommandList, pass: &super::Pass, note: &ID3D12PipelineState, gpu: u64) {
+        // SAFETY: the caller's; live objects of ours.
+        unsafe {
+            l.SetComputeRootSignature(&pass.root);
+            l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            l.SetComputeRootShaderResourceView(5, gpu);
+            l.SetPipelineState(note);
+            l.Dispatch(1, 1, 1);
+            uav_barrier(l);
+        }
+    }
+
+    /// After [`note_picture`]: the two numbers the final pass just read from `exposed`, for the same frame. Read
+    /// by a shader of ours as the pass's own did, so in the state it was read in. Whether it recorded anything.
+    pub(crate) fn note_final(list: &HostList, exposed: Result<(u64, u64), &'static str>) -> bool {
+        let (Some(pass), Some(back)) = (pass(), back()) else { return false };
+        let Some(note) = &pass.note else { return false };
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((slot, p)) = line.as_mut().and_then(|l| l.ring.current()) else { return false };
+        // (Once a frame, and for the frame whose picture was taken.)
+        if p.picture.is_none() || p.final_asked {
+            return false;
+        }
+        p.final_asked = true;
+        list.keep(&pass.cells);
+        let l = &list.list;
+        uav_barrier(l);
+        let ran = match exposed {
+            Ok((gpu, address)) => {
+                p.final_same = Some(address == RESOLVED.load(Relaxed));
+                // SAFETY: as above; the buffer is the one the draw before read, held by the list.
+                unsafe { note_numbers(l, pass, note, gpu) };
+                true
+            }
+            Err(why) => {
+                p.final_why = why;
+                false
+            }
+        };
+        // With what `raise` noted in this same frame.
+        copy_cells(l, &back.0, u64::from(slot) * SLOT_BYTES + FINAL_AT, &pass.cells, HELD_AT + (KEPT - 3) * 16, 48);
+        mark(l, &back.0, slot, Piece::Final, p.frame);
+        ran
+    }
+
     /// After the final pass's draw into `target`: three rows of the picture, and what the pass was given.
     pub(crate) fn note_picture(list: &HostList, target: &ID3D12Resource, pass: Pass) {
         // SAFETY: a plain query on a live resource.
@@ -2313,7 +2619,8 @@ pub(crate) mod exposure {
         (sound && scale > 0.0 && (scale.log2() - now).abs() < 0.1).then_some((now, target))
     }
 
-    /// What `mean` keeps of a frame: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN`, `RULE`.
+    /// What the passes keep of a frame: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN`, `RULE`,
+    /// and `raise`'s `UNITS`, `UNITS_OF` (`FINAL` comes by itself).
     pub(super) type Kept = [[f32; 4]; KEPT as usize];
 
     /// What a jump is told from: the light in view, that of the middle of the picture, the title's own
@@ -2355,10 +2662,15 @@ pub(crate) mod exposure {
         recorder: Recorder,
         hour: DayNight,
         marks: u32,
+        finder: crate::lighttrace::Reference,
+        cover: crate::lighttrace::Cover,
         /// The last exposure read and when its copy was asked for; texels that are no exposure.
         ev: Option<((f32, f32), f32)>,
         invalid: u32,
         last: Option<(Kept, Sample)>,
+        /// The number of the last `raise` looked at, and of the last in a frame's own record.
+        raised: Option<f32>,
+        noted: Option<f32>,
         /// Seconds this took since the last line.
         took: f32,
         /// The options last said (with the floor of no place).
@@ -2374,6 +2686,7 @@ pub(crate) mod exposure {
             indirect: ["legacy", "darner", "stabilized", "off"][estimator() as usize],
             shade: LOOKS[LOOK.load(Relaxed) as usize % LOOKS.len()].0,
             floor: room_floor(outdoors),
+            new_units: units::chosen_new(),
             street_v11: STREET_V11.load(Relaxed),
             edges: !left_out.gradient,
             local: !left_out.local,
@@ -2403,7 +2716,14 @@ pub(crate) mod exposure {
             }
             // SAFETY: as above, aligned; the card writes whole numbers.
             let kept = unsafe { base.cast::<Kept>().read_volatile() };
-            let [_, [seen, ..], _, [_, _, street_now, _], [sky_luma, sky_part, sky_lit, ours], _, [title, added, gap, middle], [rule, ..]] = kept;
+            let [_, [seen, ..], _, [_, _, street_now, _], [sky_luma, sky_part, sky_lit, ours], _, [title, added, gap, middle], [rule, ..], read, [serial, ..], _] = kept;
+            // (Those of the `raise` before this frame's: looked at in any session, with or without a trace.)
+            if self.raised.replace(serial) != Some(serial) && units::asked(serial).is_some() {
+                units::read(read[3] == 1.0 || read[3] == 4.0);
+            }
+            // SAFETY: as above, aligned.
+            let rows = d.last.then(|| unsafe { base.add(FINAL_AT as usize).cast::<[[f32; 4]; 3]>().read_volatile() });
+            let units = Units::of(p, rows, &mut self.noted);
             let sample = Sample {
                 frame: p.frame,
                 at: p.at,
@@ -2412,7 +2732,8 @@ pub(crate) mod exposure {
                 ev: own_ev.map_or([f32::NAN; 4], |((now, to), at)| [now, to, now.exp2(), at]),
                 light: [seen, middle, title, added, ours, street_now, sky_luma, sky_part],
                 picture,
-                pass: p.pass.unwrap_or(Pass { scale: f32::NAN, local: [f32::NAN; 5], ..Pass::default() }),
+                pass: p.pass.unwrap_or(Pass { local: [f32::NAN; 5], ..Pass::default() }),
+                units,
             };
             self.last = Some((kept, sample));
             let ev = self.ev.filter(|e| p.at - e.1 < 1.0).map_or(f32::NAN, |e| e.0.0);
@@ -2434,20 +2755,38 @@ pub(crate) mod exposure {
             }
             let marks = crate::lighttrace::marks();
             let new = marks.wrapping_sub(std::mem::replace(&mut self.marks, marks));
-            if let Some(m) = self.recorder.next(sample, new) {
+            if let Some(said) = self.cover.next(&sample) {
+                tracing::info!("room light units: {said}");
+            }
+            // The room as it is seen with v13 when the marker is pressed first: the reference.
+            match self.finder.next(&sample, new) {
+                Some(Ok(f)) => {
+                    tracing::info!(p_ref = f.p, windows = ?f.windows, spread_ev = f.spread, frames = f.frames, in_use = f.first, "room light units: the pre-exposure of the place marked (the first of a session is the reference)");
+                    if f.first {
+                        units::set_reference(f.p);
+                    }
+                }
+                Some(Err(why)) => tracing::info!(why, "room light units: the place marked is no reference"),
+                None => {}
+            }
+            for m in self.recorder.next(sample, new) {
+                let Some(end) = m.end else {
+                    crate::lighttrace::write(file, m);
+                    continue;
+                };
                 tracing::info!(
-                    "light_trace #{}: {} at {:.2} s (frame {}), held {}, {} frames written, {} more in it | lost copies={} not written={}",
-                    m.id, m.cause, m.began, m.lines.iter().find(|l| l.at >= m.began).map_or(0, |l| l.frame),
-                    m.held.map_or("longer than followed".to_owned(), |h| format!("{h:.2} s")), m.lines.len(), m.grouped, self.ring.lost, self.recorder.suppressed
+                    "light_trace #{}: {} at {:.2} s, held {}, frames {} to {}: {} written of {}, {} with the units read, {} with the final pass's scale, {} more in it | lost copies={} not written={}",
+                    m.id, m.cause, m.began, m.held.map_or("longer than followed".to_owned(), |h| format!("{h:.2} s")),
+                    end.first, end.last, end.written, end.last.wrapping_sub(end.first) + 1, end.read, end.scaled, m.grouped, self.ring.lost, self.recorder.suppressed
                 );
-                crate::lighttrace::write(file.clone(), m);
+                crate::lighttrace::write(file, m);
             }
         }
 
         /// The line a second: the last frame whose numbers came.
         fn say(&mut self, at: f32, ago: f32) {
             let Some((kept, sample)) = self.last else { return };
-            let [held, [seen, level, clipped, spoilt], _, [raw, goes_to, street_now, far], [sky_luma, sky_part, sky_lit, ours], [_, hours, _, roofed], [title, added, gap, middle], [rule, ..]] = kept;
+            let [held, [seen, level, clipped, spoilt], _, [raw, goes_to, street_now, far], [sky_luma, sky_part, sky_lit, ours], [_, hours, _, roofed], [title, added, gap, middle], [rule, ..], ..] = kept;
             let exposure = match (COPIED.load(Relaxed), REFUSED.load(Relaxed), self.ev) {
                 (0, 0, _) => "not read (its draw was not met)".to_owned(),
                 (0, n, _) => format!("not read ({n} draws into another kind of target)"),
@@ -2466,7 +2805,7 @@ pub(crate) mod exposure {
                  | street: raw={raw:.4} goes_to={goes_to:.4} now={street_now:.4} ours={ours:.4} off={gap:+.1}EV by={} hours={hours:.0} roofed={roofed:.0}s far={:.0}% \
                  | sky={sky_luma:.4} of={:.0}% lit={:.0}% | title_indirect={title:.4} ours_added={added:.4} \
                  | {} street_share={street_share:.2} x{bound:.2} floor={:.3} crease={:.2} | frame={:.0}ms jumps={} \
-                 | picture={:.3}/{:.3}/{:.3} pass={} scale={:.4} local={:?} sample={} age={:.0}ms lost={} trace={:.0}us",
+                 | picture={:.3}/{:.3}/{:.3} pass={} local={:?} sample={} age={:.0}ms lost={} trace={:.0}us | room_units={}",
                 estimator(),
                 clipped * 100.0,
                 0.2126 * held[0] + 0.7152 * held[1] + 0.0722 * held[2],
@@ -2485,12 +2824,12 @@ pub(crate) mod exposure {
                 sample.picture[1],
                 sample.picture[2],
                 if sample.pass.program.is_empty() { "none" } else { sample.pass.program },
-                sample.pass.scale,
                 sample.pass.local,
                 sample.frame,
                 (at - sample.at) * 1000.0,
                 self.ring.lost,
                 self.took * 1e6 / self.frames.max(1) as f32,
+                sample.units.said(),
             );
         }
     }
@@ -2511,16 +2850,21 @@ pub(crate) mod exposure {
                 recorder: Recorder::default(),
                 hour: DayNight::default(),
                 marks: crate::lighttrace::marks(),
+                finder: Default::default(),
+                cover: Default::default(),
                 ev: None,
                 invalid: 0,
                 last: None,
+                raised: None,
+                noted: None,
                 took: 0.0,
                 said_of: None,
             });
             let at = line.began.elapsed().as_secs_f32();
             let outdoors = crate::rtproxy::outdoors();
             let config = config(outdoors);
-            let new = Pending { frame: 0, at, config, outdoors, exposure: None, picture: None, pass: None };
+            let upscaler = f32::from_bits(UPSCALER.swap(0x7fc0_0000, Relaxed));
+            let new = Pending { at, config, outdoors, upscaler, ..Pending::default() };
             let options = Some(Config { floor: 0.0, ..config });
             if line.said_of != options {
                 line.said_of = options;
@@ -2558,25 +2902,7 @@ pub(crate) mod exposure {
             line.took += line.began.elapsed().as_secs_f32() - at;
             (slot, line.ring.frame)
         };
-        let moved = |before, after| D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    // SAFETY: borrowed for the call, not released.
-                    pResource: unsafe { std::mem::transmute_copy(cells) },
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: before,
-                    StateAfter: after,
-                }),
-            },
-            ..Default::default()
-        };
-        // SAFETY: an open list; the cells are in the unordered access state the pass left.
-        unsafe {
-            list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.list.CopyBufferRegion(&back.0, u64::from(slot) * SLOT_BYTES, cells, HELD_AT, KEPT_BYTES);
-            list.list.ResourceBarrier(&[moved(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-        }
+        copy_cells(&list.list, &back.0, u64::from(slot) * SLOT_BYTES, cells, HELD_AT, KEPT_BYTES);
         mark(&list.list, &back.0, slot, Piece::Light, frame);
     }
 }
@@ -2671,7 +2997,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[LOWEST] = lowest.to_bits();
     words[11] = once_by_place(once_word(once()), outdoors).to_bits();
     words[STREET_AT..LOOK_AT].copy_from_slice(&street().words(dt, outdoors));
-    words[LOOK_AT..].copy_from_slice(&[look.crease, by_room(look.by_room, outdoors)].map(f32::to_bits));
+    words[LOOK_AT..UNITS_AT].copy_from_slice(&[look.crease, by_room(look.by_room, outdoors)].map(f32::to_bits));
+    if role == Role::Resolve {
+        words[UNITS_AT..].copy_from_slice(&units::words(outdoors, lowest, views.exposed, level > 0.0));
+    }
     // With the stand-in off nothing of ours is added, and what was noted last is none of this frame's.
     // (And `once = 1` notes another thing there.)
     if level == 0.0 || once() == OnceMode::Ratio {
@@ -2697,6 +3026,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        // (Read where `units` says so alone; some buffer all the same.)
+        l.SetComputeRootShaderResourceView(5, views.exposed.unwrap_or(pass.points.GetGPUVirtualAddress()));
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -2929,6 +3260,7 @@ mod on_a_card {
                 l.SetComputeRootDescriptorTable(2, table);
                 l.SetComputeRootUnorderedAccessView(3, self.pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, self.pass.points.GetGPUVirtualAddress());
+                l.SetComputeRootShaderResourceView(5, self.pass.points.GetGPUVirtualAddress());
                 // The places before the mean, as in the title from its second frame on.
                 for (n, (pso, x, y)) in [(&self.pass.place, 8, 9), (&self.pass.keep, 8, 9), (&self.pass.mean, 1, 1), (&self.pass.gather, 20, 45)].into_iter().enumerate() {
                     if n > 0 {
@@ -3008,10 +3340,43 @@ mod on_a_card {
 
         /// `raise` in a street, over an image with none of the title's light: what it notes of each place.
         fn raise(&mut self) -> Vec<[f32; 4]> {
+            self.raise_at(&[], [0.0; 2], [0.0; 2]);
+            self.read((2 * CELLS + 1) * 16, 25 * CELLS as usize)
+        }
+
+        /// The same with the constants of `set` over its own, the title's two numbers as they are before it in
+        /// the list and as something writes them to the same place after it: the texel in the middle as it is
+        /// left, and the three rows `raise` and the final pass's note write.
+        fn raise_at(&mut self, set: &[(usize, f32)], two: [f32; 2], later: [f32; 2]) -> ([u32; 1], [[f32; 4]; 3]) {
+            let place = resource(&self.device, D3D12_HEAP_TYPE_DEFAULT, false, 256);
+            let from = resource(&self.device, D3D12_HEAP_TYPE_UPLOAD, false, 256);
+            let mut at = std::ptr::null_mut();
+            // SAFETY: an upload buffer of ours.
+            unsafe {
+                from.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<[[f32; 2]; 2]>().write([two, later]);
+                from.Unmap(0, None);
+            }
+            let moved = |of: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        // SAFETY: borrowed for the call, not released.
+                        pResource: unsafe { std::mem::transmute_copy(of) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            };
+            let (dest, read) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             let mut words = [0u32; WORDS];
-            for (at, v) in [(0, 0.8f32), (2, 1.0), (3, 0.6), (4, 0.1), (5, 0.45), (MOST, 1.0), (LEAST, 1.0), (SKY_SHARE, 1.0), (STREET_AT, 0.25), (LOOK_AT, 0.4)] {
+            for (at, v) in [(0, 0.8f32), (2, 1.0), (3, 0.6), (4, 0.1), (5, 0.45), (MOST, 1.0), (LEAST, 1.0), (SKY_SHARE, 1.0), (STREET_AT, 0.25), (LOOK_AT, 0.4)].iter().chain(set).copied() {
                 words[at] = v.to_bits();
             }
+            // (Bits, not a number.)
+            words[UNITS_AT + 2] = u32::from(set.iter().any(|s| s.0 == UNITS_AT + 2 && s.1 > 0.0));
             (words[6], words[7]) = (W as u32, H as u32);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: W as u64, Height: H as u32, DepthOrArraySize: 1, MipLevels: 1,
@@ -3035,14 +3400,27 @@ mod on_a_card {
                 l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table + 2 * self.step });
                 l.SetComputeRootUnorderedAccessView(3, self.pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, self.pass.points.GetGPUVirtualAddress());
+                l.CopyBufferRegion(&place, 0, &from, 0, 8);
+                l.ResourceBarrier(&[moved(&place, dest, read)]);
+                l.SetComputeRootShaderResourceView(5, place.GetGPUVirtualAddress());
                 l.SetPipelineState(&self.pass.raise);
                 l.Dispatch(W as u32 / 8, H as u32 / 8, 1);
+                uav_barrier(l);
+                l.ResourceBarrier(&[moved(&place, read, dest)]);
+                l.CopyBufferRegion(&place, 0, &from, 8, 8);
+                l.ResourceBarrier(&[moved(&place, dest, read)]);
+                exposure::note_numbers(l, &self.pass, self.pass.note.as_ref().unwrap(), place.GetGPUVirtualAddress());
+                let light = light.as_ref().unwrap();
+                l.ResourceBarrier(&[moved(light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let (x, y) = (W as u32 / 2, H as u32 / 2);
+                exposure::copy_parts(l, &self.back, light, DXGI_FORMAT_R32_UINT, &[(CELL_BYTES.next_multiple_of(512), D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 })]);
             }
             self.run();
             // SAFETY: as in `frame`.
             unsafe { self.list.CopyBufferRegion(&self.back, 0, &self.pass.cells, 0, CELL_BYTES) };
             self.run();
-            self.read((2 * CELLS + 1) * 16, 25 * CELLS as usize)
+            let rows = self.read::<[f32; 4]>((HELD + 8) * 16, 3);
+            ([self.read::<u32>(CELL_BYTES.next_multiple_of(512), 1)[0]], [rows[0], rows[1], rows[2]])
         }
 
         fn read<T: Copy>(&self, from: u64, n: usize) -> Vec<T> {
@@ -3270,6 +3648,100 @@ mod on_a_card {
         println!("{street:?} noted {:?} sky {:?}", note(25), note(3));
         assert!((0.9..1.6).contains(&(note(25)[0] / street[0])) && note(25)[3] >= 1.0);
         assert_eq!(note(3)[..3], [0.0; 3]);
+    }
+
+    /// The green of a texel of the light's image.
+    fn green(texel: u32) -> f32 {
+        (texel >> 9 & 511) as f32 * ((texel >> 27) as f32 - 24.0).exp2()
+    }
+
+    /// A dark room, its light's image made with a pre-exposure that goes up and down: what is shown of it is what
+    /// the final pass, which divides by it, leaves. With the unit of `new` it stays; as v13 had it, it jumps.
+    #[test]
+    fn a_rooms_least_light_goes_with_the_pre_exposure() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.show(|_, _| [0.0; 3]);
+        rig.outdoors = Some(0.0);
+        for _ in 0..3 {
+            rig.frame(Estimator::Stabilized, TUNE, 1.0 / 16.0);
+        }
+        let reference = 2.0;
+        let given = [1.0f32, 2.0, 8.0, 4.0, 1.0, 1.0, 4.0, 2.0, 1.0, 3.0, 3.0, 3.0, 0.004, 0.004, 900.0, 900.0];
+        // (So that an answer of the frame before cannot pass for this one's.)
+        assert!((1..given.len()).any(|n| given[n] != given[n - 1]));
+        let (mut shown, mut read) = ([Vec::new(), Vec::new()], Vec::new());
+        for (n, p) in given.into_iter().enumerate() {
+            for (kind, shown) in shown.iter_mut().enumerate() {
+                let uses = if kind == 1 { reference } else { 0.0 };
+                let set = [(SKY_SHARE, 0.0), (LOWEST, 0.03), (UNITS_AT, 0.03), (UNITS_AT + 1, uses), (UNITS_AT + 2, 1.0), (UNITS_AT + 3, n as f32)];
+                // Written again right after it, at the same place: it has the numbers it was made with.
+                let later = [1.0 / 77.0, 77.0];
+                let ([texel], [units, of, last]) = rig.raise_at(&set, [1.0 / p, p], later);
+                assert_eq!((units[0], units[1], units[3], of[0]), (1.0 / p, p, 1.0, n as f32));
+                assert_eq!(last[..2], later);
+                assert!((units[2] / if kind == 1 { 0.03 * p / reference } else { 0.03 } - 1.0).abs() < 1e-5);
+                shown.push((green(texel) / p).log2());
+                read.push(units[1]);
+            }
+        }
+        let wide = |v: &[f32]| v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min);
+        println!("shown, by EV: v13 {:.2} over the first nine, new {:.3}", wide(&shown[0][..9]), wide(&shown[1]));
+        assert!((wide(&shown[0][..9]) - 3.0).abs() < 0.1, "v13's jump of eight times is not here: {:?}", shown[0]);
+        assert!(wide(&shown[1]) < 0.1, "{:?}", shown[1]);
+        // At the reference both are the same light.
+        assert!((shown[0][1] - shown[1][1]).abs() < 1e-6);
+        // The frame before's numbers would not have passed: the same check with them fails.
+        let late: Vec<f32> = (1..9).map(|n| (0.03 * given[n - 1] / reference / given[n]).log2()).collect();
+        assert!(wide(&late) > 2.0);
+        // Nor the two numbers taken the one for the other, which are each other's inverse too.
+        let set = [(SKY_SHARE, 0.0), (LOWEST, 0.03), (UNITS_AT, 0.03), (UNITS_AT + 1, reference), (UNITS_AT + 2, 1.0)];
+        let ([texel], _) = rig.raise_at(&set, [8.0, 1.0 / 8.0], [1.0; 2]);
+        assert!(((green(texel) / 8.0).log2() - shown[1][2]).abs() > 5.0);
+    }
+
+    /// What cannot be the two numbers leaves the light as v13 had it, texel for texel, and never at nothing.
+    #[test]
+    fn a_reading_that_is_none_leaves_the_light_as_it_was() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.show(|_, _| [0.0; 3]);
+        rig.outdoors = Some(0.0);
+        for _ in 0..3 {
+            rig.frame(Estimator::Stabilized, TUNE, 1.0 / 16.0);
+        }
+        let at = |there: f32, inside: f32, lowest: f32| [(SKY_SHARE, 0.0), (LOWEST, lowest), (UNITS_AT, inside), (UNITS_AT + 1, 1.0), (UNITS_AT + 2, there)];
+        let ([was], _) = rig.raise_at(&[(SKY_SHARE, 0.0), (LOWEST, 0.03)], [0.0; 2], [0.0; 2]);
+        assert!((green(was) / 0.03 - 1.0).abs() < 0.02);
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (two, said) in [
+            ([0.0, 0.0], 2.0), ([nan, 1.0], 2.0), ([1.0, nan], 2.0), ([0.0, inf], 2.0), ([inf, 0.0], 2.0), ([-0.5, -2.0], 2.0),
+            ([1.0, 2.0], 3.0), ([0.5, 8.0], 3.0), ([1.0 / 1e6, 1e6], 4.0), ([1e6, 1.0 / 1e6], 4.0),
+        ] {
+            // Between two that read well: nothing of them is kept.
+            let ([texel], rows) = rig.raise_at(&at(1.0, 0.03, 0.03), two, [1.0; 2]);
+            assert_eq!((texel, rows[0][3], rows[1][1]), (was, said, 1.0), "{two:?}");
+            let ([texel], rows) = rig.raise_at(&at(1.0, 0.03, 0.03), [0.25, 4.0], [1.0; 2]);
+            assert!(rows[0][3] == 1.0 && (green(texel) / green(was) - 4.0).abs() < 0.1);
+        }
+        // Not there; and there, in a street, where no part of it is a room's.
+        assert_eq!(rig.raise_at(&at(0.0, 0.03, 0.03), [0.25, 4.0], [1.0; 2]).0, [was]);
+        assert_eq!(rig.raise_at(&at(1.0, 0.0, 0.03), [0.25, 4.0], [1.0; 2]).0, [was]);
+        // The factor at one: the same texel. A least light of none stays none.
+        assert_eq!(rig.raise_at(&at(1.0, 0.03, 0.03), [1.0, 1.0], [1.0; 2]).0, [was]);
+        assert_eq!(rig.raise_at(&at(1.0, 0.0, 0.0), [0.25, 4.0], [1.0; 2]).0, [0]);
+    }
+
+    /// Where the place's own light is over the least, the unit of the least changes nothing.
+    #[test]
+    fn a_lit_room_is_the_same_in_either_unit() {
+        let Some(mut rig) = Rig::new() else { return };
+        rig.show(|_, _| [2.0; 3]);
+        rig.outdoors = Some(0.0);
+        for _ in 0..20 {
+            rig.frame(Estimator::Stabilized, TUNE, 1.0 / 16.0);
+        }
+        let at = |uses| [(SKY_SHARE, 0.0), (LOWEST, 0.03), (UNITS_AT, 0.03), (UNITS_AT + 1, uses), (UNITS_AT + 2, 1.0)];
+        let texels = [0.0, 1.0].map(|uses| rig.raise_at(&at(uses), [0.25, 4.0], [1.0; 2]).0[0]);
+        assert!(texels[0] == texels[1] && green(texels[0]) > 0.2, "{texels:?}");
     }
 
     /// A day comes to rest at the light it did.
@@ -3603,6 +4075,45 @@ mod tests {
         assert!((after(16, 1.2) - after(144, 1.2)).abs() < 1e-4);
     }
 
+    /// The part that goes with the pre-exposure: the whole of a known room's, none of a street's. (The other way,
+    /// the whole of the least light times the factor, dims a street's by it too: not taken.)
+    #[test]
+    fn a_streets_least_light_has_no_unit_of_a_room() {
+        for chosen in [None, Some(0.0), Some(0.008), Some(0.015), Some(0.03)] {
+            for n in 0..=20 {
+                let out = n as f32 / 20.0;
+                let (all, inside) = (floor_in(Some(out), 0.03, chosen, 1.0), floor_inside(Some(out), 0.03, chosen, 1.0));
+                assert!(inside >= 0.0 && inside <= all + 1e-7, "{chosen:?} {out}: {inside} of {all}");
+                // Whatever the factor, never under nothing, and what is the street's is there.
+                for factor in [1.0 / 4096.0, 0.1, 1.0, 10.0] {
+                    assert!(all + inside * (factor - 1.0) >= all - inside - 1e-7);
+                }
+            }
+            let (room, street) = (floor_inside(Some(0.0), 0.03, chosen, 1.0), floor_inside(Some(1.0), 0.03, chosen, 1.0));
+            assert!((room - floor_in(Some(0.0), 0.03, chosen, 1.0)).abs() < 1e-8 && street == 0.0);
+            // Where the place is not known, or only now is: as it was.
+            assert_eq!((floor_inside(None, 0.03, chosen, 1.0), floor_inside(Some(0.0), 0.03, chosen, 0.0)), (0.0, 0.0));
+        }
+        let (street, tenth) = (floor_in(Some(1.0), 0.03, None, 1.0), 0.1);
+        assert_eq!(street + floor_inside(Some(1.0), 0.03, None, 1.0) * (tenth - 1.0), 0.015);
+        assert!(street * tenth < 0.002, "the other way");
+    }
+
+    #[test]
+    fn the_unit_asked_for_is_used_only_with_all_it_needs() {
+        use super::units::{parse, state};
+        assert_eq!(state(true, true, None, true, Some(1.0), 0.03), "new");
+        assert_eq!(state(false, true, None, true, Some(1.0), 0.03), "v13");
+        for other in [
+            state(true, false, None, true, Some(1.0), 0.03), state(true, true, Some("no"), true, Some(1.0), 0.03), state(true, true, None, false, Some(1.0), 0.03),
+            state(true, true, None, true, None, 0.03), state(true, true, None, true, Some(1.0), 0.0),
+        ] {
+            assert!(other != "new" && other != "v13");
+        }
+        assert_eq!(parse("0.0625\n"), Some(0.0625));
+        assert!(["", "0", "-1", "NaN", "inf", "1e30", "x"].iter().all(|t| parse(t).is_none()));
+    }
+
     #[test]
     fn the_least_light_of_a_room_is_the_rooms_alone() {
         let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
@@ -3748,12 +4259,13 @@ mod tests {
         assert_eq!((names[SKY_SHARE], names[LOWEST]), ("sky_share", "lowest"), "{names:?}");
         assert_eq!(names[HOLD_BY..STREET_AT], ["hold_by", "rim", "mode", "fresh", "rise", "sink_by", "tint", "slack"]);
         assert_eq!(names[STREET_AT..LOOK_AT], ["back", "top", "up", "down", "leap", "seconds", "sky_cap", "open_sky"]);
-        assert_eq!(names[LOOK_AT..], ["crease", "by_room"]);
+        assert_eq!(names[LOOK_AT..UNITS_AT], ["crease", "by_room"]);
+        assert_eq!(names[UNITS_AT..], ["inside", "reference", "units", "serial"]);
         // The numbers after the outdoors' that the read-back copies, in its order.
-        for (n, name) in ["HELD", "STATS", "SPOILT", "STREET", "SKY", "WATCH", "OWN", "RULE"].iter().enumerate() {
+        for (n, name) in ["HELD", "STATS", "SPOILT", "STREET", "SKY", "WATCH", "OWN", "RULE", "UNITS", "UNITS_OF", "FINAL"].iter().enumerate() {
             assert!(SOURCE.contains(&format!("#define {name} (OUTDOORS + {})", n + 1)), "{name}");
         }
-        assert_eq!(KEPT, 8);
+        assert_eq!(KEPT, 11);
         assert!(SOURCE.contains(&format!("#define ROOM_LEAST {ROOM_LEAST:?}")));
     }
 

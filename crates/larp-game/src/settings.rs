@@ -90,6 +90,8 @@ pub enum Target {
     ShadePart(usize),
     /// The least light of a room without ray tracing (`larp_gpu::ask_room_floor`).
     RoomFloor,
+    /// The unit of that light (`larp_gpu::ask_room_units`): 0 v13's, 1 the scene's.
+    RoomUnits,
 }
 
 impl Target {
@@ -120,6 +122,7 @@ impl Target {
             Target::ShadeLook => Some("v11"),
             Target::ShadePart(_) => Some("as Shade says"),
             Target::RoomFloor => Some("as in v12"),
+            Target::RoomUnits => Some("v13"),
         }
     }
 
@@ -149,7 +152,8 @@ impl Target {
             | Target::StreetLight
             | Target::ShadeLook
             | Target::ShadePart(_)
-            | Target::RoomFloor => false,
+            | Target::RoomFloor
+            | Target::RoomUnits => false,
         }
     }
 }
@@ -743,6 +747,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Least light in rooms without ray tracing. low, medium: darker rooms, the street as it is. off: none.",
         target: Target::RoomFloor,
         choices: &[c("off", 0.0), c("low", 0.008), c("medium", 0.015), c("v12", 0.03)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "room_light_units",
+        page: Page::Picture,
+        label: "Room light units",
+        about: "new: the least light of rooms follows the game's exposure, against flashes. With v13, press F9 in a still room first: its reference.",
+        target: Target::RoomUnits,
+        choices: &[c("v13", 0.0), c("new", 1.0)],
         when: When::Now,
         env: None,
     },
