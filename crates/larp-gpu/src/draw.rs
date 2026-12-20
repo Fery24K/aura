@@ -1465,6 +1465,15 @@ fn decoded_view(record: Option<DecodedRecord>) -> Option<View> {
     }
 }
 
+/// Whether the list of the fill before, with `records` records, `words`
+/// words and `at` places, can be built on for a table of `count` slots and
+/// `entries` entries: a record for each entry, and words and places sized as
+/// a whole build sizes them. A list short of any of them is built whole; the
+/// carry would index past its end.
+fn before_sized_for(count: u32, entries: usize, records: usize, words: usize, at: usize) -> bool {
+    records == entries && words == count.max(1) as usize && at == words
+}
+
 #[inline]
 fn table_handle(table: u64, in_heap: u32, k: u32) -> u64 {
     if k < in_heap { table + u64::from(k) * 32 } else { 0 }
@@ -11901,7 +11910,8 @@ impl State {
             let from_before = from_before
                 && count == built.count
                 && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & TABLE_SHAPE == 0);
+                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & TABLE_SHAPE == 0)
+                && built.sized_for(count);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -14145,6 +14155,12 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Whether this list can be built on for the next fill of `count` slots
+    /// ([`before_sized_for`] on its own lengths).
+    fn sized_for(&self, count: u32) -> bool {
+        before_sized_for(count, self.entries.len(), self.records.len(), self.words.len(), self.at.len())
+    }
+
     /// Where this stage can read the list without making a fresh copy.
     #[inline]
     fn placement(
@@ -14838,6 +14854,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_list_before_short_of_a_record_word_or_place_is_built_whole() {
+        assert!(before_sized_for(4, 3, 3, 4, 4));
+        assert!(before_sized_for(0, 0, 0, 1, 1), "an empty table has one word");
+        assert!(!before_sized_for(4, 3, 2, 4, 4), "a record short");
+        assert!(!before_sized_for(4, 3, 0, 4, 4), "no records");
+        assert!(!before_sized_for(5, 3, 3, 4, 4), "words for another count");
+        assert!(!before_sized_for(4, 3, 3, 4, 3), "a place short");
+    }
+
+    /// A list built whole, as a fill that cannot carry builds it (sized as the
+    /// non-carry branch of the table fill sizes it, every entry written by
+    /// `write_entry`, the transient layout's records copied in after the
+    /// walk), is sized for the carry at the next fill of the same table: valid
+    /// lists never fall back to a whole build because of the size check.
+    #[test]
+    fn a_list_built_whole_is_sized_for_the_carry_at_the_next_fill() {
+        for (count, len) in [(256u32, 32u32), (32, 32), (65, 3), (1, 1), (64, 1), (255, 31), (0, 0)] {
+            let mut b = Built::default();
+            b.entries = (0..len).map(|i| count - 1 - i * (count / len)).collect();
+            // The non-carry branch's sizing, as in the table fill.
+            b.words.clear();
+            b.words.resize(count.max(1) as usize, 99);
+            b.at.clear();
+            b.at.resize(b.words.len(), 0);
+            b.records.clear();
+            for i in 0..len as usize {
+                let entry = Entry { word: 7 + i as u32, shift: 0, owed: false, lasts: Lasts::List, own: Own::Place };
+                b.write_entry(i, 0, [0; 4], &entry);
+            }
+            let snapshot = vec![[1u64; 4]; len as usize];
+            b.records.extend_from_slice(&snapshot[..b.entries.len()]);
+            assert!(b.sized_for(count), "count {count}, {len} entries");
+            // (An empty table and a one-slot table both have one word.)
+            if count > 0 {
+                assert!(!b.sized_for(count + 1), "count {count}: another count still builds whole");
+            }
+        }
+    }
+
+    #[test]
     fn direct_dispatch_clamps_only_unsplittable_axes() {
         const MAX: u32 = u32::MAX;
         for split in [false, true] {
@@ -15102,6 +15158,7 @@ mod tests {
                 assert!(out.made && !out.prior && out.found.is_empty() && out.writes == 0);
                 assert_eq!((out.part, out.list, out.live, out.heap), (b.part, b.list, b.live, b.heap));
                 assert_eq!((out.count, out.layout, out.revision), (count, b.layout, b.revision));
+                assert!(out.sized_for(count), "a restored list is sized for the carry");
                 assert_eq!((out.chunk, out.offset, out.owed, out.lasts_mask), (b.chunk, b.offset, b.owed, b.lasts_mask));
                 assert!(out.counts == b.counts);
             }
