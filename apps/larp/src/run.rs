@@ -276,6 +276,9 @@ pub fn run(
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
     larp_loader::report_crashes();
+    if larp_loader::enable_script_guard(&hash, image.base()) {
+        tracing::info!("script guard: a script's read through an empty reference gives 0");
+    }
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
             tracing::info!("parachute mission guard enabled");

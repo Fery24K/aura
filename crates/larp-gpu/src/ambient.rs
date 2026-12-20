@@ -1009,7 +1009,6 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=38, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), SRV(t1)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -1125,7 +1124,6 @@ float3 seen(int2 p, float2 size) {
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
-[RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
@@ -1187,7 +1185,6 @@ uint bin_of(float l) { return uint(clamp((log2(max(l, 1e-9)) + 11.0) * 4.0, 0.0,
 float level_of(uint bin) { return exp2((float(bin) + 0.5) / 4.0 - 11.0); }
 // So that black has a logarithm. Under a twentieth of a dim room's mean.
 #define DARK 0.0005
-[RootSignature(RS)]
 [numthreads(LANES, 1, 1)]
 void mean(uint thread : SV_GroupIndex) {
     bool steady = (mode & 4u) != 0;
@@ -1396,7 +1393,6 @@ void mean(uint thread : SV_GroupIndex) {
 
 #ifdef NOTE
 // The two numbers the final pass is given, for the log.
-[RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void note_final(uint3 at : SV_DispatchThreadID) {
     cells[FINAL] = float4(asfloat(exposed.Load2(0)), 1.0, 0.0);
@@ -1404,7 +1400,6 @@ void note_final(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef PLACE
-[RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
@@ -1414,7 +1409,6 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-[RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     // The CPU can record a keep ahead of a gather that executes first.
@@ -1463,7 +1457,6 @@ RWTexture3D<float3> scattered : register(u0);
 // at the eye and grows with the square of the distance to the light seen there.
 // (This volume is for glass, particles and what the half-size images of the air miss;
 // the picture's own haze is held in CS_ApplyCombinedDeferred, larp-shader's `by_hash`.)
-[RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
@@ -1511,7 +1504,6 @@ float beside(int2 p, uint w, uint h) {
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
 // title's sky kept, made no brighter than that.
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
@@ -1584,7 +1576,6 @@ float beside(int2 p, uint w, uint h) {
 // light the points around the surface seen there hold, whatever its
 // direction, and the room's slow mean before any point was gathered.
 // `level` and `constant` as above.
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
@@ -1618,7 +1609,6 @@ RWTexture2D<float3> reflected : register(u0);
 // stands before the water) takes the mean of its lit neighbours. The title's upscale reads both at
 // a silhouette, and the empty ones drew a black or teal edge round piers, boats and figures.
 // shortcut: in place, so a run may fill a texel or two more; a second image if that ever shows.
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void spread(uint3 at : SV_DispatchThreadID) {
     uint w, h;
@@ -1656,7 +1646,6 @@ bool lone(float a, float c, float b) {
     float ka = c / a - 1.0, kb = c / b - 1.0;
     return min(abs(ka), abs(kb)) > 0.02 && abs(ka + kb) > 0.02;
 }
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
@@ -1847,19 +1836,48 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// One descriptor at register 0 of its kind, in a table.
+fn one(kind: D3D12_DESCRIPTOR_RANGE_TYPE) -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE { RangeType: kind, NumDescriptors: 1, ..Default::default() }
+}
+
+fn table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// The root signatures are made here, not embedded in the shaders: under Wine
+/// vkd3d-proton refuses one taken from the compiled shader, and the whole
+/// stand-in was missing (nogueiraaaabb/aura#92, found by triggered02, #93).
+/// In order: `Set` b0, t0, u0, u1, u2, t1.
+fn make_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use crate::host::{root_param_constants, root_param_descriptor, root_signature_from_params};
+    let (srv, uav) = (one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV), one(D3D12_DESCRIPTOR_RANGE_TYPE_UAV));
+    root_signature_from_params(device, &[
+        root_param_constants(0, WORDS as u32),
+        table(&srv),
+        table(&uav),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+    ])
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+    let root = make_root(device)?;
+    let pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
             &format!("#define {part}\n#define EDGE {:?}\n{SOURCE}", edge()),
             entry,
             s!("cs_5_1"),
         )?;
-        // SAFETY: the root signature is inside the shader; plain creations.
+        // SAFETY: the root signature and the code live through the creation.
         unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -1887,7 +1905,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
-        root: root.ok_or_else(windows::core::Error::empty)?,
+        root,
         keep,
         mean,
         place,
@@ -1997,7 +2015,6 @@ pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
 }
 
 const NEUTRAL_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
 cbuffer Params : register(b0) { float level; uint width; uint height; };
 RWTexture2D<uint> light : register(u0);
 uint pack(float3 c) {
@@ -2010,7 +2027,6 @@ uint pack(float3 c) {
     }
     return (uint(exponent + 15) << 27) | m.r | (m.g << 9) | (m.b << 18);
 }
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void neutral(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
@@ -2025,9 +2041,11 @@ struct NeutralPass {
 
 fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
     let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
-    // SAFETY: the shader contains its root signature; the code lives through creation.
+    let uav = one(D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+    let root =
+        crate::host::root_signature_from_params(device, &[crate::host::root_param_constants(0, 3), table(&uav)])?;
+    // SAFETY: the root signature and the code live through the creation.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -4277,11 +4295,10 @@ mod tests {
         assert!(!runs(Role::Miss, true, true, true, true));
     }
 
-    /// The root signature, the cbuffer and the words written agree, and the
+    /// The cbuffer and the words written agree, and the
     /// band's top and floor go where the cbuffer has `most` and `least`.
     #[test]
     fn the_constants_agree() {
-        assert!(SOURCE.contains(&format!("RootConstants(num32BitConstants={WORDS}, b0)")));
         let start = SOURCE.find("cbuffer Set").expect("the cbuffer");
         let block = &SOURCE[start..start + SOURCE[start..].find("};").expect("its end")];
         let block = &block[block.find('{').expect("its start") + 1..];

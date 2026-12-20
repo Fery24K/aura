@@ -2636,7 +2636,7 @@ impl DeviceFailure {
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
-                "AURA requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
+                "This PC's graphics driver or Windows is too old for AURA. Update both (NVIDIA or AMD site, and Windows Update) and try again. Direct3D 12 enhanced barriers are missing (0x887A0004).".into(),
             code => format!("AURA could not initialize Direct3D 12 (0x{code:08X})."),
         }
     }
@@ -2688,7 +2688,7 @@ mod device_startup_tests {
         let mut unsupported = failure(0x887a_0004);
         assert_eq!(unsupported.startup_message(), "AURA could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert_eq!(unsupported.startup_message(), "AURA requires Direct3D 12 enhanced barriers (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "This PC's graphics driver or Windows is too old for AURA. Update both (NVIDIA or AMD site, and Windows Update) and try again. Direct3D 12 enhanced barriers are missing (0x887A0004).");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
