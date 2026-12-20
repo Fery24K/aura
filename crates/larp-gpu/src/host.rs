@@ -14703,9 +14703,15 @@ impl Host {
             }
             match fault {
                 Ok(fault) if fault.PageFaultVA != 0 => {
-                    let va = fault.PageFaultVA;
+                    // Matched against the addresses the GPU used: some
+                    // runtimes give the fault back cut to 48 bits.
+                    let raw = fault.PageFaultVA;
+                    let va = sign_extended_fault(raw).unwrap_or(raw);
                     fault_va = Some(va);
-                    text.push_str(&format!("; page fault at GPU address {va:#x}"));
+                    text.push_str(&format!("; page fault at GPU address {raw:#x}"));
+                    if va != raw {
+                        text.push_str(&format!(" (read as {va:#x}: given without its sign-extended top 16 bits)"));
+                    }
                     for (what, head) in [
                         ("allocations it lies in", fault.pHeadExistingAllocationNode),
                         ("recently freed allocations it lay in", fault.pHeadRecentFreedAllocationNode),
@@ -20522,6 +20528,14 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
+/// The address a device-removed page fault was at, when the runtime gives
+/// it cut to 48 bits: bit 47 set and nothing above it (one runtime reports
+/// `0xb80210040000` for an allocation it lists at `0xffffb80210040000`).
+/// Anything else is the address as it is (`None`).
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
@@ -23323,5 +23337,35 @@ mod removal_report_tests {
             Ok(())
         });
         assert_eq!(next, Ok(Some(2)));
+    }
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
+        assert_eq!(sign_extended_fault(0xb802_1004_0000), Some(0xffff_b802_1004_0000));
+        assert_eq!(sign_extended_fault(0x8000_0000_0000), Some(0xffff_8000_0000_0000));
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+    }
+
+    #[test]
+    fn other_faults_are_taken_as_they_are() {
+        // Below bit 47, already sign-extended, or past 48 bits without the
+        // extension: nothing to undo.
+        for va in [0x1_2345_6000, 0x7fff_ffff_ffff, 0xffff_b802_1004_0000, 0x1_8000_0000_0000] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
+        let source = (0xffff_b802_1000_0000, 0x10_0000);
+        let raw = 0xb802_1004_0000;
+        assert!(fault_in(raw, source).ends_with("below its source)"));
+        let va = sign_extended_fault(raw).unwrap_or(raw);
+        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
 }
