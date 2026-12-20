@@ -1479,6 +1479,13 @@ fn table_handle(table: u64, in_heap: u32, k: u32) -> u64 {
     if k < in_heap { table + u64::from(k) * 32 } else { 0 }
 }
 
+/// Whether vertices `first..first + count` at `stride` bytes each lie in a
+/// buffer of `size` bytes. The sum is taken in u64: in u32 it wraps (release
+/// builds do not check), and a huge range passed for a few bytes.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    (u64::from(first) + u64::from(count)).checked_mul(stride).is_some_and(|end| end <= size)
+}
+
 #[inline(always)]
 fn records_eq_nonzero(a: &[u64; 4], b: &[u64; 4]) -> bool {
     let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
@@ -13198,7 +13205,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -15049,6 +15056,17 @@ mod tests {
         for _ in 0..2 {
             assert!(sent.update(false, 64, Arg::Srv, 1));
         }
+    }
+
+    #[test]
+    fn rectangles_refuse_a_vertex_range_whose_u32_sum_wraps() {
+        let (first, count, stride, size) = (0xffff_fff0u32, 0x20u32, 4u64, 4096u64);
+        // The u32 sum wraps to 16 vertices, 64 bytes: inside the buffer.
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64);
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(vertices_fit(100, 300, 16, 6400));
+        assert!(!vertices_fit(100, 301, 16, 6400));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
     }
 
     #[test]
