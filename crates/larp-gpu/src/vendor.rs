@@ -493,12 +493,12 @@ fn recording_switch(name: &str, value: Option<&str>) -> Option<bool> {
     }
 }
 
-fn view_age_mode_of(value: Option<&str>, wine: bool) -> ViewAge {
+fn view_age_mode_of(value: Option<&str>) -> ViewAge {
     match recording_switch("LARP_VIEW_AGE", value) {
         Some(false) => ViewAge::Counted,
         Some(true) => ViewAge::Held,
-        None if wine => ViewAge::Held,
-        None => ViewAge::Unwatched,
+        // AURA: on Windows too. A list already on the card reads the slot the CPU writes there as well.
+        None => ViewAge::Held,
     }
 }
 
@@ -508,8 +508,10 @@ pub(crate) fn view_age_mode() -> ViewAge {
     if let Some(mode) = MODE.get() {
         return *mode;
     }
-    let Some(wine) = crate::host::cached_wine() else { return ViewAge::Unwatched };
-    *MODE.get_or_init(|| view_age_mode_of(std::env::var("LARP_VIEW_AGE").ok().as_deref(), wine))
+    if crate::host::cached_wine().is_none() {
+        return ViewAge::Unwatched;
+    }
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var("LARP_VIEW_AGE").ok().as_deref()))
 }
 
 fn rtas_copy_barrier_for(wine: bool, value: Option<&str>) -> bool {
@@ -597,19 +599,19 @@ mod tests {
     }
 
     #[test]
-    fn recording_switches_default_to_wine_and_accept_overrides_on_both_platforms() {
+    fn recording_switches_have_their_defaults_and_accept_overrides_on_both_platforms() {
         for wine in [false, true] {
             for value in [None, Some(""), Some("unknown")] {
                 assert_eq!(rtas_copy_barrier_for(wine, value), wine);
-                assert_eq!(view_age_mode_of(value, wine), if wine { ViewAge::Held } else { ViewAge::Unwatched });
+                assert_eq!(view_age_mode_of(value), ViewAge::Held);
             }
             for off in ["0", "off", "false", "no", " OFF ", "0 "] {
                 assert!(!rtas_copy_barrier_for(wine, Some(off)));
-                assert_eq!(view_age_mode_of(Some(off), wine), ViewAge::Counted);
+                assert_eq!(view_age_mode_of(Some(off)), ViewAge::Counted);
             }
             for on in ["1", "on", "true", "yes", " Yes ", " on"] {
                 assert!(rtas_copy_barrier_for(wine, Some(on)));
-                assert_eq!(view_age_mode_of(Some(on), wine), ViewAge::Held);
+                assert_eq!(view_age_mode_of(Some(on)), ViewAge::Held);
             }
         }
     }

@@ -1054,7 +1054,7 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 }
 
 /// A slot is made of a registry texture only with a host view older than
-/// every list on the card: under Wine, or with `LARP_VIEW_AGE=1`
+/// every list on the card, unless `LARP_VIEW_AGE=0`
 /// ([`view_age_mode`]).
 ///
 /// The host writes a slot from the CPU while lists sent before may still

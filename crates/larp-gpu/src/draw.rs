@@ -14890,7 +14890,7 @@ mod tests {
             b.at.resize(b.words.len(), 0);
             b.records.clear();
             for i in 0..len as usize {
-                let entry = Entry { word: 7 + i as u32, shift: 0, owed: false, lasts: Lasts::List, own: Own::Place };
+                let entry = Entry { word: 7 + i as u32, owed: false, lasts: Lasts::List, own: Own::Place };
                 b.write_entry(i, 0, [0; 4], &entry);
             }
             let snapshot = vec![[1u64; 4]; len as usize];

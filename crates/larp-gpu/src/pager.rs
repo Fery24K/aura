@@ -3475,8 +3475,8 @@ mod tests {
         for address in [cpu, small, block] {
             cleanup(address);
         }
-        let rollback = std::env::var("LARP_PLACED_UNMAP_EVICT")
-            .is_ok_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off"));
+        let rollback = !std::env::var("LARP_PLACED_UNMAP_EVICT")
+            .is_ok_and(|s| s.trim() == "1");
         assert_eq!(kept, [true, rollback, rollback]);
         assert_eq!(after, before + u64::from(!rollback));
         if !rollback {
@@ -3500,8 +3500,8 @@ mod tests {
         let c = map_dest(&second) as u64;
         assert_eq!(b / PAGE as u64, c / PAGE as u64);
         let keep = [a, b, c].map(|address| texture_at(address, &DESC).unwrap());
-        let rollback = std::env::var("LARP_PLACED_UNMAP_EVICT")
-            .is_ok_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off"));
+        let rollback = !std::env::var("LARP_PLACED_UNMAP_EVICT")
+            .is_ok_and(|s| s.trim() == "1");
         unsafe { free_map(first.as_mut_ptr()) };
         assert_eq!(present(b), rollback);
         assert!(present(a) && present(c));
