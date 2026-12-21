@@ -2144,9 +2144,7 @@ mod tests {
             (RESET, "default", Mode::Auto),
             (RIGHT, "always", Mode::Always),
         ] {
-            press(action);
-            press(UP); // Leaving the row commits any pending step.
-            press(DOWN);
+            if action == RESET { press(RESET) } else { press(CONFIRM); press(action); press(CONFIRM) }
             assert_eq!(advisor::mode(), mode, "{label}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("always", label));
             assert!(!QUEUED.load(Ordering::Acquire));
@@ -2204,9 +2202,7 @@ mod tests {
                 (RIGHT, "100%", 100), (RIGHT, "125%", 125), (RIGHT, "150%", 150),
                 (RIGHT, "200%", 200), (RESET, "default", 100), (LEFT, "75%", 75),
             ] {
-                press(action);
-                press(DOWN);
-                press(UP);
+                if action == RESET { press(RESET) } else { press(CONFIRM); press(action); press(CONFIRM) }
                 assert_eq!(panel_scale(), percent);
                 assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("75%", label));
                 assert!(!QUEUED.load(Ordering::Acquire));
@@ -2215,9 +2211,7 @@ mod tests {
             // The launch's value is the default: the player's own comes first.
             assert_eq!(panel_scale(), 75);
             for (action, label, percent) in [(RESET, "default", 124), (RIGHT, "150%", 150), (RESET, "default", 124)] {
-                press(action);
-                press(DOWN);
-                press(UP);
+                if action == RESET { press(RESET) } else { press(CONFIRM); press(action); press(CONFIRM) }
                 assert_eq!(panel_scale(), percent);
                 assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("75%", label));
             }
@@ -2432,12 +2426,16 @@ mod tests {
         };
         press(TOGGLE);
         press(CONFIRM);
-        press(NEXT_PAGE); // Leaving the tab commits the pending step.
+        press(RIGHT);
+        press(CONFIRM);
+        press(NEXT_PAGE);
         assert!(larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, on);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
 
         press(PREV_PAGE);
+        press(CONFIRM);
+        press(LEFT);
         press(CONFIRM);
         press(NEXT_PAGE);
         assert!(!larp_gpu::rr::asked());

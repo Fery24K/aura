@@ -95,6 +95,8 @@ pub(super) struct Menu {
     page: usize,
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
+    /// Enter opened the selected row's choices: Left/Right pick, Enter saves, Escape drops.
+    editing: bool,
     rebind: Option<Rebind>,
     armed: bool,
     held: u32,
@@ -138,6 +140,7 @@ impl Menu {
     fn leave(&mut self) {
         self.status = None;
         self.armed = false;
+        self.editing = false;
     }
 }
 
@@ -147,6 +150,9 @@ enum Action {
     Tab(usize),
     Step(i32),
     Press,
+    Open,
+    Confirm,
+    Cancel,
     Reset,
     Scroll(usize),
     Close(u32),
@@ -181,6 +187,24 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
         Action::Scroll(top) => {
             let before = std::mem::replace(&mut s.menu.positions[s.menu.page].top, top);
             return before != top;
+        }
+        Action::Confirm => {
+            s.menu.editing = false;
+            s.menu.status = None;
+            change::flush(s);
+        }
+        Action::Cancel => {
+            s.menu.editing = false;
+            s.menu.status = None;
+            change::drop_pending(s);
+        }
+        Action::Open => {
+            let Some(item) = s.menu.selected() else { return false };
+            if let Item::Control(id) = item && (controls::fixed(id).is_some() || controls::active().is_err()) {
+                return change::edit(s, item, Action::Press, now);
+            }
+            s.menu.editing = true;
+            s.menu.report(Ok(()), "Left/Right: choose. Enter: confirm. Esc: cancel.");
         }
         _ => {
             let Some(item) = s.menu.selected() else { return false };

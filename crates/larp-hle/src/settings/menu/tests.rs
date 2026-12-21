@@ -506,6 +506,13 @@ fn neural_rendering_round_trips_launcher_and_f10_choices() {
     std::fs::remove_file(s.path).unwrap();
 }
 
+/// Enter opens the row, the key picks, Enter keeps.
+fn choose(s: &mut State, key: u32) {
+    press(s, CONFIRM);
+    press(s, key);
+    press(s, CONFIRM);
+}
+
 fn press(s: &mut State, key: u32) {
     let now = s.menu.sampled.unwrap_or_else(Instant::now);
     assert!(input::poll_at(s, key, true, &[], now));
@@ -521,11 +528,9 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     std::fs::write(&s.path, "[picture]\n; keep\n").unwrap();
     let key = "right_stick_curve";
     select(&mut s, Tab::Picture, Item::Option(key));
-    press(&mut s, RIGHT);
-    press(&mut s, DOWN);
+    choose(&mut s, RIGHT);
     let opt = option(&s, key).unwrap();
     assert!(opt.running.is_some() && opt.running == opt.wanted && opt.queued.is_none());
-    press(&mut s, UP);
     press(&mut s, RESET);
     assert_eq!(option(&s, key).unwrap().running, None);
     select(&mut s, Tab::Controls, Item::Control(Id::InvertY));
@@ -581,30 +586,44 @@ fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     select(&mut s, Tab::Untested, Item::Option(key));
     assert!(s.menu.shown.as_ref().unwrap().status.problem);
     let start = Instant::now();
+    assert!(input::poll_at(&mut s, CONFIRM, true, &[], start));
+    assert!(s.menu.editing);
     let held = |s: &mut State, ms| input::poll_at(s, RIGHT, true, &[], start + Duration::from_millis(ms));
     assert!(held(&mut s, 0));
     assert!(held(&mut s, 349));
     assert_eq!(s.menu.pending.as_ref().unwrap().index, 1);
     assert!(held(&mut s, 350));
     assert_eq!(s.menu.pending.as_ref().unwrap().index, 2);
-    assert!(input::poll_at(&mut s, 0, false, &[], start + Duration::from_millis(749)));
+    // Nothing is saved on a pause: only Enter keeps the choice.
+    assert!(input::poll_at(&mut s, 0, false, &[], start + Duration::from_millis(5000)));
     assert!(!s.path.exists());
-    assert!(input::poll_at(&mut s, 0, false, &[], start + Duration::from_millis(750)));
+    assert!(input::poll_at(&mut s, CONFIRM, true, &[], start + Duration::from_millis(5001)));
+    assert!(input::poll_at(&mut s, 0, false, &[], start + Duration::from_millis(5002)));
+    assert!(!s.menu.editing);
     assert_eq!(option(&s, key).unwrap().wanted, Some(2));
     assert_eq!(option(&s, key).unwrap().running, None);
-    press(&mut s, LEFT);
-    press(&mut s, DOWN);
+    choose(&mut s, LEFT);
     assert_eq!(option(&s, key).unwrap().wanted, Some(1));
-    press(&mut s, UP);
     press(&mut s, RESET);
     assert_eq!(option(&s, key).unwrap().wanted, None);
     assert!(std::fs::read_to_string(&s.path).unwrap().contains("reflection_quality = default"));
+    // Escape drops the choice and leaves the menu open.
+    press(&mut s, CONFIRM);
     press(&mut s, RIGHT);
-    press(&mut s, NEXT_PAGE);
-    assert_eq!(option(&s, key).unwrap().wanted, Some(1));
-    press(&mut s, PREV_PAGE);
+    press(&mut s, BACK);
+    assert!(s.menu.open && !s.menu.editing && s.menu.pending.is_none());
+    assert_eq!(option(&s, key).unwrap().wanted, None);
+    // Left and Right change the tab when no row is open.
+    let page = s.menu.page;
     press(&mut s, RIGHT);
-    assert!(input::poll_at(&mut s, TOGGLE, true, &[], start + Duration::from_millis(751)));
+    assert_ne!(s.menu.page, page);
+    press(&mut s, LEFT);
+    assert_eq!(s.menu.page, page);
+    // F10 keeps a choice still open.
+    press(&mut s, CONFIRM);
+    press(&mut s, RIGHT);
+    press(&mut s, RIGHT);
+    assert!(input::poll_at(&mut s, TOGGLE, true, &[], start + Duration::from_millis(6000)));
     assert!(!s.menu.open && s.menu.pending.is_none());
     assert_eq!(option(&s, key).unwrap().wanted, Some(2));
     assert!(std::fs::read_to_string(&s.path).unwrap().contains("reflection_quality = high"));
@@ -936,8 +955,9 @@ fn another_row_is_not_edited_when_the_change_before_it_is_not_saved() {
     let switch = Item::Option("first_person");
     select(&mut s, Tab::Picture, switch);
     press(&mut s, CONFIRM);
+    press(&mut s, RIGHT);
     assert!(s.menu.pending.is_some());
-    press(&mut s, DOWN);
+    press(&mut s, CONFIRM);
     assert_eq!(s.menu.selected(), Some(switch));
     assert!(s.menu.status.as_ref().unwrap().problem && s.menu.pending.is_none());
     std::fs::remove_file(parent).unwrap();

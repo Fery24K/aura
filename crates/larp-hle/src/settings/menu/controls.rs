@@ -208,6 +208,10 @@ pub(super) fn words(id: Id) -> (&'static str, &'static str) {
     (label, about)
 }
 
+pub(super) fn steps(id: Id) -> bool {
+    matches!(entry(id).2, Field::Slider { .. } | Field::Switch { .. } | Field::Stepper { .. })
+}
+
 pub(super) fn fixed(id: Id) -> Option<(&'static str, &'static str)> {
     if id != Id::PromptStyle {
         return None;

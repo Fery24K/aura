@@ -145,7 +145,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     let mut dirty = first_person;
     let keys = repeat(&mut s.menu, held, pressed, now);
     if let Some(action) = navigation(&s.menu, keys) {
-        s.menu.reveal = matches!(action, Action::Select(_) | Action::Step(_) | Action::Press | Action::Reset);
+        s.menu.reveal = matches!(action, Action::Select(_) | Action::Step(_) | Action::Press | Action::Open | Action::Confirm | Action::Reset);
         dirty |= act(s, action, now);
         if !dirty && s.menu.reveal {
             dirty = s.menu.shown.as_ref().is_some_and(|v| v.top != v.top_for(v.selected));
@@ -155,7 +155,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         dirty |= mouse::poll(s, pointer::take(), now);
     }
     if s.menu.open {
-        if s.menu.pending.as_ref().is_some_and(|p| now >= p.due) {
+        if !s.menu.editing && s.menu.pending.as_ref().is_some_and(|p| now >= p.due) {
             change::flush(s);
             dirty = true;
         }
@@ -183,7 +183,22 @@ fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
 
 fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if keys & BACK != 0 {
-        return Some(Action::Close(BACK_SOURCES));
+        return Some(if menu.editing { Action::Cancel } else { Action::Close(BACK_SOURCES) });
+    }
+    if menu.editing {
+        // The old panels: a choice is picked with the arrows and kept with Enter.
+        if keys & (LEFT | UP) != 0 {
+            return Some(Action::Step(-1));
+        }
+        if keys & (RIGHT | DOWN) != 0 {
+            return Some(Action::Step(1));
+        }
+        return (keys & CONFIRM != 0).then_some(Action::Confirm);
+    }
+    if keys & (LEFT | RIGHT) != 0 {
+        let count = Tab::ALL.len();
+        let step = if keys & LEFT != 0 { count - 1 } else { 1 };
+        return Some(Action::Tab((menu.page + step) % count));
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
         let count = Tab::ALL.len();
@@ -197,11 +212,11 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         let step = if keys & UP != 0 { count.saturating_sub(1) } else { 1 };
         return rows.get((at + step) % count.max(1)).copied().map(Action::Select);
     }
-    if keys & (LEFT | RIGHT) != 0 {
-        return Some(Action::Step(if keys & LEFT != 0 { -1 } else { 1 }));
-    }
     if keys & RESET != 0 {
         return Some(Action::Reset);
+    }
+    if keys & CONFIRM != 0 && menu.selected().is_some_and(change::has_choices) {
+        return Some(Action::Open);
     }
     (keys & CONFIRM != 0).then_some(Action::Press)
 }

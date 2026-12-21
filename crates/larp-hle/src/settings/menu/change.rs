@@ -137,6 +137,22 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
     true
 }
 
+/// Rows whose value is picked from a list (not a key, a button or a file).
+pub(super) fn has_choices(item: Item) -> bool {
+    match item {
+        Item::Option(_) => true,
+        Item::Control(id) => controls::steps(id),
+    }
+}
+
+/// Forgets the step still waiting; the file and the title keep what they had.
+pub(super) fn drop_pending(s: &mut State) {
+    let Some(p) = s.menu.pending.take() else { return };
+    if let Item::Option(key) = p.item && let Some(o) = option(s, key) && previews(o.def) {
+        ours(o.def, o.wanted.map(|i| o.def.choices[i].value));
+    }
+}
+
 /// Saves the step still waiting, if any. False if that failed.
 pub(super) fn flush(s: &mut State) -> bool {
     let Some(p) = s.menu.pending.take() else { return true };
