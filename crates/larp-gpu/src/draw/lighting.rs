@@ -495,11 +495,13 @@ impl State {
         let texture = |(slot, offset): (u8, u32)| {
             let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return Err("its table is not set") };
             let view = crate::descriptor::view(table + u64::from(offset) * 4).ok_or("no view")?;
-            let View::Shader(resource, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else { return Err("a view of no texture") };
+            let View::Shader(resource, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view.clone()) else { return Err("a view of no texture") };
             if resource == 0 {
                 return Err("a null view");
             }
             let texture = crate::resource::host_resource(resource as This).ok_or("a texture not on the card")?;
+            // As before the title's own read: another object's texels in the same memory are copied first.
+            super::readable(list, ResourceType::Srv, &view, None).map_err(|_| "a texture not ready")?;
             // SAFETY: a plain query on a live resource.
             Ok((texture, unsafe { texture.GetDesc() }, resource))
         };

@@ -126,8 +126,8 @@ fn flat(d: &D3D12_RESOURCE_DESC) -> bool {
 /// A visit to the page: what was done in it last, and what is to be said.
 struct Visit {
     frames: u32,
-    /// The list and the normals our texture was last made in and from, in the frame `frames`.
-    made: (u64, usize),
+    /// The lists and the normals our texture was made in and from, in the frame `frames`.
+    made: Vec<(u64, usize)>,
     /// Draws given our light.
     draws: u32,
     said: bool,
@@ -135,7 +135,7 @@ struct Visit {
     looked: Option<u32>,
 }
 
-static VISIT: Mutex<Visit> = Mutex::new(Visit { frames: u32::MAX, made: (0, 0), draws: 0, said: false, looked: None });
+static VISIT: Mutex<Visit> = Mutex::new(Visit { frames: u32::MAX, made: Vec::new(), draws: 0, said: false, looked: None });
 /// The frame of a visit whose numbers are copied, and the frames after which the card is done with it.
 const LOOK_AT: u32 = 30;
 const DONE_AFTER: u32 = 16;
@@ -147,10 +147,10 @@ fn visit() -> std::sync::MutexGuard<'static, Visit> {
 /// The visit at its frame `frames`: another one where the count went back.
 fn step(v: &mut Visit, frames: u32) {
     if frames < v.frames {
-        *v = Visit { frames, made: (0, 0), draws: 0, said: false, looked: None };
+        *v = Visit { frames, made: Vec::new(), draws: 0, said: false, looked: None };
     } else if frames > v.frames {
         v.frames = frames;
-        v.made = (0, 0);
+        v.made.clear();
     }
 }
 
@@ -264,15 +264,11 @@ void shine(uint3 id : SV_DispatchThreadID) {
 const WORDS: usize = 16;
 type Said = [[f32; 4]; 4];
 const SAID_BYTES: u64 = size_of::<Said>() as u64;
-/// Views in our heap, as a ring: a pass writes three, which last until its list has run.
-const VIEWS: u32 = 96;
+/// The views a recording of the pass reads and writes by.
+const VIEWS: u32 = 3;
 
 struct Pass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
     step: u32,
-    next: AtomicU32,
     root: ID3D12RootSignature,
     measure: ID3D12PipelineState,
     shine: ID3D12PipelineState,
@@ -300,7 +296,6 @@ fn pass() -> Option<&'static Pass> {
 
 impl Pass {
     fn new(device: &ID3D12Device, said: ID3D12Resource, back: ID3D12Resource) -> windows::core::Result<Pass> {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let measure = crate::host::compile(SOURCE, s!("measure"), s!("cs_5_1"))?;
         let shine = crate::host::compile(SOURCE, s!("shine"), s!("cs_5_1"))?;
         // SAFETY: plain creations from the live code; a read-back buffer may stay mapped.
@@ -314,20 +309,10 @@ impl Pass {
                 })
             };
             let (measure, shine) = (pipeline(&measure)?, pipeline(&shine)?);
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
             let mut read = std::ptr::null_mut();
             back.Map(0, None, Some(&mut read))?;
             Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
+                step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 root,
                 measure,
                 shine,
@@ -370,18 +355,33 @@ impl Pass {
         Ok(held.insert(made).clone())
     }
 
+    /// Room for one recording's views: its list keeps it until the card is done, so no other writes there.
+    fn views(device: &ID3D12Device) -> windows::core::Result<ID3D12DescriptorHeap> {
+        // SAFETY: a plain creation.
+        unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+    }
+
     /// Records the two passes; `between` puts what the first wrote in order for the second.
     ///
     /// # Safety
     /// An open list; live resources of the kinds asked for, `light` open to unordered access and the others
-    /// to be read by compute shaders; `cells` names the picture's cells, `exposed` 8 bytes, if there.
-    unsafe fn record(&self, device: &ID3D12Device, l: &ID3D12GraphicsCommandList, given: &Given, light: &ID3D12Resource, cells: u64, strength: f32, between: impl Fn()) {
+    /// to be read by compute shaders; `views` new and kept until the list has run; `cells` names the picture's cells, `exposed` 8 bytes, if there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record(&self, device: &ID3D12Device, l: &ID3D12GraphicsCommandList, views: &ID3D12DescriptorHeap, given: &Given, light: &ID3D12Resource, cells: u64, strength: f32, between: impl Fn()) {
         // SAFETY: a plain query on a live resource.
         let d = unsafe { given.normals.GetDesc() };
         let size = [d.Width as u32, d.Height];
         let words = words(given.camera, strength, given.exposed.is_some(), size);
-        let slot = self.next.fetch_add(1, Relaxed) % (VIEWS / 3) * 3;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((slot + at) * self.step) as usize };
+        // SAFETY: a plain query on a live heap.
+        let first = unsafe { views.GetCPUDescriptorHandleForHeapStart() };
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + (at * self.step) as usize };
         let read = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -397,10 +397,10 @@ impl Pass {
             for (at, r) in [Some(given.normals), given.title, Some(light)].into_iter().enumerate() {
                 crate::shows::wrote(cpu(at as u32), r, "as a view of the leads' page's light");
             }
-            l.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            l.SetDescriptorHeaps(&[Some(views.clone())]);
             l.SetComputeRootSignature(&self.root);
             l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) });
+            l.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
             // (Not read where it is not there; some buffer all the same.)
             l.SetComputeRootShaderResourceView(2, given.exposed.unwrap_or(cells));
             l.SetComputeRootUnorderedAccessView(3, cells);
@@ -449,15 +449,17 @@ pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D
         );
     }
     let key = (list.id(), given.normals.as_raw() as usize);
-    if v.made == key {
+    if v.made.contains(&key) {
         return Ok((light, false));
     }
-    v.made = key;
+    let views = Pass::views(&host.device).map_err(|_| "no room for our views")?;
+    v.made.push(key);
     let look = frames == LOOK_AT;
     if look {
         v.looked = Some(frames);
     }
     drop(v);
+    list.keep(&views);
     list.keep(&light);
     list.keep(cells);
     list.keep(given.normals);
@@ -470,10 +472,10 @@ pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D
     let [open, close] = crate::barriers::srv_to_uav_around(&light);
     let l = &list.list;
     // SAFETY: an open list; the title's draw is about to read the normals and its light, so they are in a
-    // layout shaders read (the caller asked the list); ours is opened here; the cells are the stand-in's.
+    // layout shaders read (the caller made them ready); ours is opened here; the cells are the stand-in's.
     unsafe {
         crate::barriers::record_textures(l, &[open]);
-        pass.record(&host.device, l, given, &light, cells.GetGPUVirtualAddress(), level() * rise(frames), || crate::barriers::everything(list));
+        pass.record(&host.device, l, &views, given, &light, cells.GetGPUVirtualAddress(), level() * rise(frames), || crate::barriers::everything(list));
         crate::barriers::record_textures(l, &[close]);
         crate::barriers::everything(list);
         if look {
@@ -522,13 +524,13 @@ mod tests {
 
     #[test]
     fn a_visit_begins_where_the_count_goes_back() {
-        let mut v = Visit { frames: u32::MAX, made: (0, 0), draws: 0, said: false, looked: None };
+        let mut v = Visit { frames: u32::MAX, made: Vec::new(), draws: 0, said: false, looked: None };
         step(&mut v, 0);
-        (v.said, v.made, v.draws) = (true, (1, 2), 3);
+        (v.said, v.made, v.draws) = (true, vec![(1, 2)], 3);
         step(&mut v, 0);
-        assert!(v.said && v.made == (1, 2));
+        assert!(v.said && v.made == [(1, 2)]);
         step(&mut v, 1);
-        assert!(v.said && v.made == (0, 0) && v.draws == 3);
+        assert!(v.said && v.made.is_empty() && v.draws == 3);
         step(&mut v, 0);
         assert!(!v.said && v.draws == 0);
     }
@@ -697,7 +699,8 @@ mod tests {
                     moved(&list, &card, dest, open);
                 }
                 let given = Given { normals: &image, title: None, exposed: Some(from.GetGPUVirtualAddress() + NORMALS_BYTES + CELLS_BYTES), camera: Some(camera) };
-                pass.record(&device, &list, &given, &light, card.GetGPUVirtualAddress(), strength, || {
+                let views = Pass::views(&device).unwrap();
+                pass.record(&device, &list, &views, &given, &light, card.GetGPUVirtualAddress(), strength, || {
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 });
                 moved(&list, &light, open, D3D12_RESOURCE_STATE_COPY_SOURCE);

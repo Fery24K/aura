@@ -704,6 +704,8 @@ pub(crate) struct State {
     singles: SingleSlots,
     /// AURA: our light for the draw being bound, in place of the indirect light it reads (`crate::studio`).
     studio: Option<ID3D12Resource>,
+    /// AURA: whether the stage being bound is the one it is for.
+    studio_here: bool,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -5957,6 +5959,7 @@ impl State {
             lent,
             singles,
             studio,
+            studio_here,
             list_views,
             byte_views,
             own_cache_list,
@@ -6073,6 +6076,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         *studio = None;
+        *studio_here = false;
         list_views.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
@@ -7341,6 +7345,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            self.studio_here = self.studio.is_some() && stage.shader.lighting.studio;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -7422,7 +7427,7 @@ impl State {
                 + stage.promoted_cbvs.len();
             // (Not where our light goes in place of one of them: for this draw alone.)
             let stage_cache_eligible = promoted_cache_on
-                && self.studio.is_none()
+                && !self.studio_here
                 && promoted_read_only
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
@@ -10655,7 +10660,7 @@ impl State {
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
         let can_cache_records =
-            kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache && self.studio.is_none();
+            kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache && !self.studio_here;
         let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
             && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, &mut records_buf)
         {
@@ -10871,7 +10876,7 @@ impl State {
         // AURA: ours in place of the indirect light, where the program reads it out of the lists
         // (`stage_lists` has the other way; `crate::studio`).
         if !uav
-            && !compute
+            && self.studio_here
             && (table_slot, entry) == crate::studio::ENTRY
             && base_shape == crate::studio::SHAPE
             && let Some(light) = self.studio.clone()
@@ -11516,7 +11521,7 @@ impl State {
                 At::Persistent(i) => self.persistent.get_mut(&i).map(Box::as_mut),
             };
             // AURA: ours in place of one entry, for this draw alone: in a list of its own, not to be found again.
-            let studio = self.studio.clone().filter(|_| !compute && slot == crate::studio::INDIRECT.0 && lighting::studio_reads(t));
+            let studio = self.studio.clone().filter(|_| self.studio_here && slot == crate::studio::INDIRECT.0 && lighting::studio_reads(t));
             let cacheable = cfg!(not(feature = "diagnostics")) && single_table_stage && picks.is_empty() && studio.is_none();
             let mut cached_own = None;
             let mut rebuilt = None;
