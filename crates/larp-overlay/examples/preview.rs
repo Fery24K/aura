@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         about: "The generator of the extra frames. DLSS needs an RTX card; FSR and MVFG run on any card.".into(),
         effect: Tag::new("Takes effect at once.", false),
         status: Status { text: "MVFG: ready, 2x".into(), problem: false },
-        hints: "Up/Down move  Left/Right change  Tab page  Del default  Esc close".into(),
+        hints: "Up/Down move  Left/Right page  Enter change  Del default  Esc close".into(),
         ..SettingsView::default()
     };
     save("f10", settings.draw(&theme, scale, 100))?;

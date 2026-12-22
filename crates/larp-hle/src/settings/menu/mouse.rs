@@ -20,7 +20,8 @@ pub(super) fn handle(s: &mut State, p: Pointer, at: Point, now: Instant) -> bool
         let top = (view.top as i32 + p.wheel * WHEEL).clamp(0, view.top_most() as i32);
         return act(s, Action::Scroll(top as usize), now);
     }
-    if !p.pressed && (!p.moved || p.down) {
+    // A nudge of the mouse does not leave a row that is open; a click does.
+    if !p.pressed && (!p.moved || p.down || s.menu.editing) {
         return false;
     }
     let Some(target) = view.target(at) else { return false };

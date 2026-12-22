@@ -140,7 +140,6 @@ impl Menu {
     fn leave(&mut self) {
         self.status = None;
         self.armed = false;
-        self.editing = false;
     }
 }
 

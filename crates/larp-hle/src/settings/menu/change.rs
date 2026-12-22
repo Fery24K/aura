@@ -154,7 +154,13 @@ pub(super) fn drop_pending(s: &mut State) {
 }
 
 /// Saves the step still waiting, if any. False if that failed.
+/// A row still open was not confirmed: whatever leaves it puts back what it had.
 pub(super) fn flush(s: &mut State) -> bool {
+    if std::mem::take(&mut s.menu.editing) {
+        s.menu.status = None;
+        drop_pending(s);
+        return true;
+    }
     let Some(p) = s.menu.pending.take() else { return true };
     commit(s, p.item, Some(p.index));
     s.menu.status.as_ref().is_none_or(|s| !s.problem)

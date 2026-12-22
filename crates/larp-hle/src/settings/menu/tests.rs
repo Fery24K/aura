@@ -619,14 +619,27 @@ fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     assert_ne!(s.menu.page, page);
     press(&mut s, LEFT);
     assert_eq!(s.menu.page, page);
-    // F10 keeps a choice still open.
-    press(&mut s, CONFIRM);
-    press(&mut s, RIGHT);
-    press(&mut s, RIGHT);
-    assert!(input::poll_at(&mut s, TOGGLE, true, &[], start + Duration::from_millis(6000)));
-    assert!(!s.menu.open && s.menu.pending.is_none());
-    assert_eq!(option(&s, key).unwrap().wanted, Some(2));
-    assert!(std::fs::read_to_string(&s.path).unwrap().contains("reflection_quality = high"));
+    // Without Enter nothing is kept: not by F10, another window, F7, a tab or another row.
+    let before = std::fs::read_to_string(&s.path).unwrap();
+    let leave: [fn(&mut State); 5] = [
+        |s| _ = act(s, Action::Close(TOGGLE), Instant::now()),
+        |s| input::suspend_at(s, Instant::now()),
+        |s| _ = change::flush(s),
+        |s| _ = act(s, Action::Tab(0), Instant::now()),
+        |s| _ = act(s, Action::Select(s.menu.items[0]), Instant::now()),
+    ];
+    for leave in leave {
+        s.menu.open = true;
+        select(&mut s, Tab::Untested, Item::Option(key));
+        press(&mut s, 0);
+        press(&mut s, CONFIRM);
+        press(&mut s, RIGHT);
+        assert!(s.menu.editing && s.menu.pending.is_some());
+        leave(&mut s);
+        assert!(!s.menu.editing && s.menu.pending.is_none());
+        assert_eq!(option(&s, key).unwrap().wanted, None);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), before);
+    }
     std::fs::remove_file(&s.path).unwrap();
 }
 
@@ -923,6 +936,11 @@ fn the_mouse_selects_changes_and_scrolls_what_is_drawn() {
     assert!(!mouse::handle(&mut s, Pointer::default(), find(&view, Target::Row(other)), now));
     assert!(mouse::handle(&mut s, hover, find(&view, Target::Row(other)), now));
     assert_eq!(s.menu.selected(), Some(s.menu.items[other]));
+    // With a row open, only a click on another one leaves it.
+    s.menu.editing = true;
+    assert!(!mouse::handle(&mut s, hover, find(&view, Target::Row(row)), now));
+    assert!(s.menu.editing && s.menu.selected() == Some(s.menu.items[other]));
+    s.menu.editing = false;
     // A click on the value's right half is the next one, on the left half the one before.
     let click = Pointer { pressed: true, released: true, ..Pointer::default() };
     for (target, saved) in [(Target::Next(row), "first_person = on"), (Target::Previous(row), "first_person = off")] {

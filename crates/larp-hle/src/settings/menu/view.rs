@@ -42,8 +42,10 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         status: s.menu.status.clone().or_else(|| item.and_then(|i| status(s, i))).unwrap_or_default(),
         hints: if s.menu.rebind.is_some() {
             "Press a key or Mouse1 to Mouse5  Esc cancel  Del clear  F10 hide".into()
+        } else if s.menu.editing {
+            "Left/Right choose  Enter confirm  Esc cancel  F10 cancel and close".into()
         } else {
-            "Up/Down move  Left/Right change  Tab page  Del default  Esc close".into()
+            "Up/Down move  Left/Right page  Enter change  Del default  Esc close".into()
         },
     };
     s.menu.items = items;
