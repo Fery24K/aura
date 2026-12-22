@@ -1,458 +1,711 @@
-//! AURA: the pause screen's view of the two leads, lit without the title's rays.
+//! AURA: the pause screen's page of the two leads, lit without the title's rays.
 //!
-//! The title draws the two as a scene of their own: their surfaces, then one full-screen draw for
-//! each kind of material that adds up eight lights and nothing else, no light around among it. A
-//! light's colour and strength are read from a table its light mixer writes on the card, and a light
-//! of no strength is left out. The mixer weighs the lights marked for it against the light around
-//! them, taken from the probes the title's rays fill, and a light may take its own from others of the
-//! table. Where the rays find nothing there is none around, so the lights can come to nothing: the two
-//! were black cut-outs on that page (GTX cards).
+//! The title draws the two before a plain backdrop with its usual deferred lighting: their surfaces, then
+//! one full-screen draw for each kind of material that adds up the lights and the indirect light. On that
+//! page it runs neither the program that puts the rays' indirect light together nor the one that measures
+//! the exposure. Without rays there is nothing in the indirect light, and no light of the page reaches the
+//! two: they were black cut-outs (GTX cards).
 //!
-//! Here, before the first of those draws, those of the eight lights the view names that have no
-//! strength in the table get their own colour and strength there, as the mixer would leave them in
-//! full light. The card itself looks whether a light has none: one the title gave any stays as it is,
-//! and so does every other light of the table. Nothing is done while the title's rays run, nor with
-//! `LARP_STUDIO_LIGHTS=0`.
+//! Here those draws, on that page alone, read a texture of ours in place of the indirect light: a studio's
+//! light by the direction each surface faces (a key light from the upper left of the camera, a weaker one
+//! from the right, some from all around), as strong as the backdrop asks for. The page is told by the two
+//! programs missing for [`PAGE`] frames in a row; in a street or a room both run in each frame, so nothing
+//! is touched there. The light comes up over [`RISE`] frames.
 //!
-//! Each stay on the page says once in the log what the title had made of the lights and what is known
-//! of them, so that a cause of another kind can be told from this one.
+//! `LARP_STUDIO_LIGHTS=<multiple>` of that light (unset: 1; `0`: off). Off as well while the title's rays run.
+//! Each visit to the page says in the log what the title had there and what came of it.
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{Interface, s};
 
+use crate::ambient::Role;
 use crate::host::HostList;
 use crate::program_text::Text;
 
-/// A program's part in this.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Part {
-    /// Compute: mixes the lights' colours and strengths.
-    Mix,
-    /// Pixel: lights one kind of material of the view with its eight lights.
-    Light,
+/// The start of the names of the programs that light one kind of material ([`crate::program_text`]). All
+/// 120 of the title's read the views below at these places of their tables.
+const LIGHTS: Text = Text::new(25, 0x8462_F55F_6DBC_CD19);
+
+pub(crate) fn part(stage: &str, container: &[u8]) -> bool {
+    stage == "pixel" && LIGHTS.is_in(container)
 }
 
-/// The texts of the programs' names ([`crate::program_text`]).
-const MIX: Text = Text::new(23, 0xDF87_DAB1_C1D5_F7EF);
-const LIGHT: Text = Text::new(27, 0x5158_7CFA_06F2_2232);
+/// Where those programs read the indirect diffuse light and the surfaces' normals: the table, the dword.
+pub(crate) const INDIRECT: (u8, u32) = (0, 1008);
+pub(crate) const NORMALS: (u8, u32) = (0, 1168);
+/// And one over the pre-exposure with the pre-exposure (in the same table).
+pub(crate) const EXPOSED: u32 = 168;
 
-pub(crate) fn part(stage: &str, container: &[u8]) -> Option<Part> {
-    match stage {
-        "compute" if MIX.is_in(container) => Some(Part::Mix),
-        "pixel" if LIGHT.is_in(container) => Some(Part::Light),
-        _ => None,
-    }
-}
+/// Frames in a row without the two programs before it is that page, and those the light comes up over.
+const PAGE: u32 = 4;
+const RISE: u32 = 20;
 
-/// `LARP_STUDIO_LIGHTS=0` leaves the view as the title lights it.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_STUDIO_LIGHTS").map_or(true, |v| v.trim() != "0")) && !crate::rt::rays_found()
-}
+/// Frames begun since either of the two last ran. The program that begins one here runs in every frame,
+/// that page's too.
+static QUIET: AtomicU32 = AtomicU32::new(0);
 
-/// The view's lights, and the bytes of one in its constants, where its number in the table lies.
-pub(crate) const LIGHTS: usize = 8;
-pub(crate) type Numbers = [u32; LIGHTS];
-pub(crate) const LIGHT_BYTES: u64 = 512;
-pub(crate) const NUMBER_AT: u64 = 32;
-/// The bytes of a light in the mixer's records and in the table it writes.
-pub(crate) const RECORD_BYTES: u64 = 128;
-pub(crate) const MIXED_BYTES: u64 = 16;
-
-/// A table the mixer wrote, in the title's memory: where, the records it was made from, and the least
-/// and most it gives a light whose strength follows the exposure.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Mixed {
-    pub(crate) table: u64,
-    pub(crate) records: u64,
-    pub(crate) len: u64,
-    pub(crate) range: [f32; 2],
-}
-
-/// The last tables written, the newest first. (The title keeps a few by turns, for more than one scene.)
-static MIXED: Mutex<[Mixed; 16]> = Mutex::new([Mixed { table: 0, records: 0, len: 0, range: [0.0; 2] }; 16]);
-
-pub(crate) fn note_mixed(m: Mixed) {
-    keep(&mut MIXED.lock().unwrap_or_else(|e| e.into_inner()), m);
-}
-
-fn keep(all: &mut [Mixed; 16], m: Mixed) {
-    let at = all.iter().position(|old| old.table == m.table).unwrap_or(all.len() - 1);
-    all[..=at].rotate_right(1);
-    all[0] = m;
-}
-
-pub(crate) fn mixed(table: u64) -> Option<Mixed> {
-    MIXED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().find(|m| m.table == table && table != 0)
-}
-
-/// A light as the mixer's record has it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Record {
-    pub(crate) colour: [f32; 3],
-    pub(crate) strength: f32,
-    pub(crate) flags: u32,
-    pub(crate) least: f32,
-    pub(crate) most: f32,
-}
-
-impl Record {
-    pub(crate) fn read(bytes: &[u8; RECORD_BYTES as usize]) -> Self {
-        let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-        let float = |at| f32::from_bits(word(at));
-        Self { colour: [float(32), float(36), float(40)], strength: float(44), flags: word(64), least: float(72), most: float(76) }
-    }
-
-    /// The light as the table should have it with no light around to weigh it against: its colour and its
-    /// own strength, inside the bounds the title set for it. `None` for one that is off.
-    pub(crate) fn own(&self, range: [f32; 2]) -> Option<[f32; 4]> {
-        const FOLLOWS_EXPOSURE: u32 = 0x100;
-        const WEIGHED: u32 = 0x80;
-        let within = |v: f32| if self.most >= self.least { v.clamp(self.least, self.most) } else { v };
-        let strength = if self.flags & FOLLOWS_EXPOSURE != 0 {
-            // The mixer gives it `range[0]` in the dark, up to `range[1]` in the light.
-            self.strength * range.into_iter().find(|v| *v > 0.0).unwrap_or(1.0)
-        } else if self.flags & WEIGHED == 0 {
-            self.strength
-        } else if self.flags & 3 == 2 {
-            self.strength * within(1.0)
-        } else {
-            within(self.strength)
-        };
-        let [r, g, b] = self.colour;
-        let sound = [r, g, b, strength].iter().all(|v| v.is_finite() && *v >= 0.0) && strength > 0.0 && r + g + b > 0.0;
-        sound.then_some([r, g, b, strength])
-    }
-}
-
-/// How long the page has been shown, what was seen to in its last frame, and what is to be said.
-struct Stay {
-    last: u64,
-    frames: u32,
-    /// The tables and lights seen to in the frame `last`.
-    seen: Vec<(u64, Numbers)>,
-    /// The frame a table was copied in to be read here, the lights' numbers, and what is known of them.
-    looks: Vec<(u64, Numbers, String)>,
-}
-
-static STAY: Mutex<Stay> = Mutex::new(Stay { last: u64::MAX, frames: 0, seen: Vec::new(), looks: Vec::new() });
-/// The page was left if it was not drawn for so many frames.
-const LEFT: u64 = 30;
-/// The frame of a stay whose lights are looked at, the frames after which the card is done with it, and
-/// the views looked at in it.
-const LOOK_AT: u32 = 10;
-const DONE_AFTER: u64 = 16;
-const LOOKS: usize = 4;
-
-/// Before a draw that lights the view with the lights `numbers` of `table`: `None` if they were seen to in
-/// this frame, else the place in [`back`] to copy them to first, if they are to be looked at.
-pub(crate) fn enter(frame: u64, table: u64, numbers: Numbers) -> Option<Option<usize>> {
-    let mut stay = STAY.lock().unwrap_or_else(|e| e.into_inner());
-    let look = step(&mut stay, frame, (table, numbers))?;
-    if stay.looks.last().is_some_and(|l| frame.saturating_sub(l.0) >= DONE_AFTER) {
-        for (at, (_, numbers, text)) in stay.looks.drain(..).enumerate() {
-            let title: Vec<String> = numbers.iter().zip(read_back(at)).map(|(n, [r, g, b, w])| format!("{n}: {r:.3} {g:.3} {b:.3} x {w:.4}")).collect();
-            tracing::info!("the leads' page: the title's lights before ours (number: colour x strength) [{}] | {text}", title.join("; "));
+pub(crate) fn note_role(role: Role) {
+    match role {
+        Role::Radiance => {
+            QUIET.fetch_add(1, Relaxed);
         }
+        Role::Resolve => QUIET.store(0, Relaxed),
+        _ => {}
     }
-    Some(look)
 }
 
-fn step(stay: &mut Stay, frame: u64, lights: (u64, Numbers)) -> Option<Option<usize>> {
-    if stay.last != frame {
-        stay.frames = if frame.wrapping_sub(stay.last) > LEFT { 1 } else { stay.frames.saturating_add(1) };
-        stay.last = frame;
-        stay.seen.clear();
+/// Whether the exposure's draw is to be looked for: never while the other program runs in each frame.
+#[inline(always)]
+pub(crate) fn waiting() -> bool {
+    QUIET.load(Relaxed) >= 2
+}
+
+pub(crate) fn note_exposure() {
+    QUIET.store(0, Relaxed);
+}
+
+/// The frames that page has been shown; `None` anywhere else, and while this is off.
+#[inline(always)]
+pub(crate) fn page() -> Option<u32> {
+    let frames = shown(QUIET.load(Relaxed))?;
+    (level() > 0.0 && !crate::rt::rays_found()).then_some(frames)
+}
+
+#[inline(always)]
+fn shown(quiet: u32) -> Option<u32> {
+    quiet.checked_sub(PAGE)
+}
+
+fn rise(frames: u32) -> f32 {
+    ((frames + 1) as f32 / RISE as f32).min(1.0)
+}
+
+fn level() -> f32 {
+    static LEVEL: OnceLock<f32> = OnceLock::new();
+    *LEVEL.get_or_init(|| parse(std::env::var("LARP_STUDIO_LIGHTS").ok().as_deref()))
+}
+
+fn parse(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 8.0))
+}
+
+/// What the pass is made from: the normals, the light the title has there (if it can be read), the two
+/// numbers of [`EXPOSED`] on the card, the camera (rows right, up, back, position).
+pub(crate) struct Given<'a> {
+    pub(crate) normals: &'a ID3D12Resource,
+    pub(crate) title: Option<&'a ID3D12Resource>,
+    pub(crate) exposed: Option<u64>,
+    pub(crate) camera: Option<[[f32; 4]; 4]>,
+}
+
+/// The format of our light, and a normal's as it is read (its three bytes are no colour).
+pub(crate) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+/// Whether our passes can read `d` as the title's normals.
+pub(crate) fn normals_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    flat(d) && matches!(d.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM)
+}
+
+/// Whether they can read `d` as the title's light.
+pub(crate) fn light_fits(d: &D3D12_RESOURCE_DESC) -> bool {
+    flat(d) && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R9G9B9E5_SHAREDEXP)
+}
+
+fn flat(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1 && d.Width <= 16384
+}
+
+/// A visit to the page: what was done in it last, and what is to be said.
+struct Visit {
+    frames: u32,
+    /// The list and the normals our texture was last made in and from, in the frame `frames`.
+    made: (u64, usize),
+    /// Draws given our light.
+    draws: u32,
+    said: bool,
+    /// The frame the numbers were copied in to be read here.
+    looked: Option<u32>,
+}
+
+static VISIT: Mutex<Visit> = Mutex::new(Visit { frames: u32::MAX, made: (0, 0), draws: 0, said: false, looked: None });
+/// The frame of a visit whose numbers are copied, and the frames after which the card is done with it.
+const LOOK_AT: u32 = 30;
+const DONE_AFTER: u32 = 16;
+
+fn visit() -> std::sync::MutexGuard<'static, Visit> {
+    VISIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The visit at its frame `frames`: another one where the count went back.
+fn step(v: &mut Visit, frames: u32) {
+    if frames < v.frames {
+        *v = Visit { frames, made: (0, 0), draws: 0, said: false, looked: None };
+    } else if frames > v.frames {
+        v.frames = frames;
+        v.made = (0, 0);
     }
-    if stay.seen.contains(&lights) {
-        return None;
+}
+
+/// Once a visit: what the title had there, and what is done or why not.
+pub(crate) fn say(frames: u32, text: impl FnOnce() -> String) {
+    let mut v = visit();
+    step(&mut v, frames);
+    if !std::mem::replace(&mut v.said, true) {
+        tracing::info!("the leads' page: {}", text());
     }
-    stay.seen.push(lights);
-    Some((stay.frames == LOOK_AT && stay.looks.len() < LOOKS).then_some(stay.looks.len()))
 }
 
-/// The entries of the lights `numbers` were copied to the next place of [`back`] in `frame`; `text`: what is
-/// known of them.
-pub(crate) fn looked(frame: u64, numbers: Numbers, text: String) {
-    STAY.lock().unwrap_or_else(|e| e.into_inner()).looks.push((frame, numbers, text));
-}
-
-type Entries = [[f32; 4]; LIGHTS];
-const ENTRIES_BYTES: u64 = LIGHTS as u64 * MIXED_BYTES;
-
-struct Back(ID3D12Resource, *const Entries);
-// SAFETY: a free-threaded object and its mapping, which lives as long.
-unsafe impl Send for Back {}
-// SAFETY: as above; only ever read here.
-unsafe impl Sync for Back {}
-
-fn back() -> Option<&'static Back> {
-    static BACK: OnceLock<Option<Back>> = OnceLock::new();
-    BACK.get_or_init(|| {
-        let buffer = crate::host::host()?.read_back_buffer(crate::hostmem::Pool::Diagnostics, LOOKS as u64 * ENTRIES_BYTES)?;
-        let mut at = std::ptr::null_mut();
-        // SAFETY: a read-back buffer may stay mapped.
-        unsafe { buffer.Map(0, None, Some(&mut at)) }.ok()?;
-        Some(Back(buffer, at.cast()))
-    })
-    .as_ref()
-}
-
-fn read_back(at: usize) -> Entries {
-    // SAFETY: mapped as long as this, `at` below LOOKS (`step`); the card wrote it frames ago.
-    back().map_or([[f32::NAN; 4]; LIGHTS], |b| unsafe { b.1.add(at).read_volatile() })
+/// A draw was given our light.
+pub(crate) fn note_draw() {
+    visit().draws += 1;
 }
 
 const SOURCE: &str = r#"
-cbuffer Set : register(b0) { uint4 number[2]; float4 own[8]; };
-RWStructuredBuffer<float4> mixed : register(u0);
-[numthreads(8, 1, 1)]
-void lights(uint i : SV_DispatchThreadID) {
-    uint at = number[i >> 2][i & 3];
-    // (By its bits: the compiler takes a strength that is no number for one above zero.)
-    int strength = asint(mixed[at].w);
-    if (own[i].w > 0.0 && (strength <= 0 || strength > 0x7f800000)) mixed[at] = own[i];
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), SRV(t2), UAV(u1), UAV(u2)"
+cbuffer Set : register(b0) {
+    // The camera's axes in the world; how strong the light is, whether `exposed` is there.
+    float3 right; float strength;
+    float3 up; uint has_exposed;
+    float3 back; uint pad;
+    uint2 size; uint2 pads;
+};
+Texture2D<float4> normals : register(t0);
+Texture2D<float4> title : register(t1);
+ByteAddressBuffer exposed : register(t2);
+RWTexture2D<float4> light : register(u0);
+// The picture in cells (`crate::ambient`), in the unit of the indirect light.
+RWStructuredBuffer<float4> cells : register(u1);
+// The backdrop's light and its luminance; the title's own light, and how far the surfaces face the camera;
+// the two numbers, the picture's mean, ours; the part of the picture that is black.
+RWStructuredBuffer<float4> said : register(u2);
+#define CX 64
+#define CY 36
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 sound(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(c, 0.0); }
+
+// As the title packs it: an octahedron's two numbers of 12 bits.
+float3 normal_at(uint2 p) {
+    uint3 b = uint3(normals.Load(int3(p, 0)).gba * 255.0 + 0.5);
+    uint bits = b.x | b.y << 8 | b.z << 16;
+    float2 o = float2(bits & 0xfffu, bits >> 12) * (2.0 / 4095.0) - 1.0;
+    float z = 1.0 - abs(o.x) - abs(o.y);
+    float t = saturate(-z);
+    o += float2(o.x >= 0.0 ? -t : t, o.y >= 0.0 ? -t : t);
+    return normalize(float3(o, z));
+}
+
+float from(float3 n, float3 way) { return saturate(dot(n, normalize(way)) * 0.8 + 0.2); }
+
+// A surface that sends back a third and faces the camera comes out about twice the backdrop.
+float3 studio(float3 n) {
+    float4 behind = said[0];
+    if (behind.a <= 0.0) return 0.0;
+    float3 tint = lerp(1.0, min(behind.rgb / behind.a, 3.0), 0.35);
+    float key = from(n, -0.35 * right + 0.5 * up + 0.9 * back);
+    float fill = from(n, 0.7 * right + 0.2 * up + 0.6 * back);
+    return min(strength * behind.a * (4.0 * key + (1.8 + 2.0 * fill) * tint), 60000.0);
+}
+
+float3 zone(uint2 a, uint2 b) {
+    float3 sum = 0.0;
+    for (uint y = a.y; y < b.y; y++) for (uint x = a.x; x < b.x; x++) sum += sound(cells[y * CX + x].rgb);
+    return sum / float((b.x - a.x) * (b.y - a.y));
+}
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void measure() {
+    // The backdrop at the picture's edges: the darkest of four places, so that a lead lit up before one or
+    // two of them does not light itself. (Before all four it could, up to the bound the cells have.)
+    float3 at[4] = { zone(uint2(0, 0), uint2(8, 10)), zone(uint2(56, 0), uint2(64, 10)), zone(uint2(0, 10), uint2(4, 26)), zone(uint2(60, 10), uint2(64, 26)) };
+    float4 behind = 0.0;
+    for (uint i = 0; i < 4; i++) {
+        float l = dot(at[i], LUMA);
+        if (l > 0.0 && (behind.a <= 0.0 || l < behind.a)) behind = float4(at[i], l);
+    }
+    said[0] = behind;
+    float3 theirs = 0.0;
+    float facing = 0.0, ours = 0.0, mean = 0.0, black = 0.0;
+    uint w, h;
+    title.GetDimensions(w, h);
+    for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
+        float2 place = (float2(x, y) + 0.5) / float2(16.0, 9.0);
+        float3 n = normal_at(uint2(place * float2(size)));
+        facing += dot(n, back) / 144.0;
+        ours += dot(studio(n), LUMA) / 144.0;
+        theirs += sound(title.Load(int3(place * float2(w, h), 0)).rgb) / 144.0;
+    }
+    for (uint c = 0; c < CX * CY; c++) {
+        float l = dot(sound(cells[c].rgb), LUMA);
+        mean += l / float(CX * CY);
+        black += l < 0.05 * behind.a ? 1.0 / float(CX * CY) : 0.0;
+    }
+    said[1] = float4(theirs, facing);
+    said[2] = float4(has_exposed != 0u ? asfloat(exposed.Load2(0)) : 0.0, mean, ours);
+    said[3] = float4(black, 0.0, 0.0, 0.0);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void shine(uint3 id : SV_DispatchThreadID) {
+    if (all(id.xy < size)) light[id.xy] = float4(studio(normal_at(id.xy)), 1.0);
 }
 "#;
-const WORDS: usize = LIGHTS * 5;
+
+const WORDS: usize = 16;
+type Said = [[f32; 4]; 4];
+const SAID_BYTES: u64 = size_of::<Said>() as u64;
+/// Views in our heap, as a ring: a pass writes three, which last until its list has run.
+const VIEWS: u32 = 96;
 
 struct Pass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
     root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    measure: ID3D12PipelineState,
+    shine: ID3D12PipelineState,
+    said: ID3D12Resource,
+    back: ID3D12Resource,
+    read: *const Said,
+    /// Our light, always readable by shaders but for the pass itself.
+    light: Mutex<Option<ID3D12Resource>>,
 }
+// SAFETY: D3D12 objects are free-threaded; the mapping lives as long as its buffer and is only read.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
 
 fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
-        let device = &crate::host::host()?.device;
-        make(device).inspect_err(|e| tracing::warn!(error = %e, "no lights for the leads' page")).ok()
+        let host = crate::host::host()?;
+        let said = host.uav_buffer(crate::hostmem::Pool::Diagnostics, SAID_BYTES)?;
+        let back = host.read_back_buffer(crate::hostmem::Pool::Diagnostics, SAID_BYTES)?;
+        Pass::new(&host.device, said, back).inspect_err(|e| tracing::warn!(error = %e, "no light for the leads' page")).ok()
     })
     .as_ref()
 }
 
-fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
-    let code = crate::host::compile(SOURCE, s!("lights"), s!("cs_5_1"))?;
-    let root = crate::host::root_signature_from_params(
-        device,
-        &[crate::host::root_param_constants(0, WORDS as u32), crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
-    )?;
-    // SAFETY: the root signature and the code live through the creation.
-    unsafe {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+impl Pass {
+    fn new(device: &ID3D12Device, said: ID3D12Resource, back: ID3D12Resource) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let measure = crate::host::compile(SOURCE, s!("measure"), s!("cs_5_1"))?;
+        let shine = crate::host::compile(SOURCE, s!("shine"), s!("cs_5_1"))?;
+        // SAFETY: plain creations from the live code; a read-back buffer may stay mapped.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &measure)?;
+            let pipeline = |code: &[u8]| {
+                device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+            };
+            let (measure, shine) = (pipeline(&measure)?, pipeline(&shine)?);
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read))?;
+            Ok(Pass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                measure,
+                shine,
+                said,
+                back,
+                read: read.cast(),
+                light: Mutex::new(None),
+            })
+        }
+    }
+
+    /// Our texture of that size. (shortcut: one for all views of the page, made again where they differ in
+    /// size; two if a page shows two at once.)
+    fn light(&self, device: &ID3D12Device, width: u64, height: u32) -> windows::core::Result<ID3D12Resource> {
+        let mut held = self.light.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = held.as_ref() {
+            // SAFETY: a plain query on a live resource.
+            let d = unsafe { t.GetDesc() };
+            if (d.Width, d.Height) == (width, height) {
+                return Ok(t.clone());
+            }
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        Ok(Pass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, RESTS, None, &mut made)? };
+        let made = made.ok_or_else(windows::core::Error::empty)?;
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &made);
+        Ok(held.insert(made).clone())
+    }
+
+    /// Records the two passes; `between` puts what the first wrote in order for the second.
+    ///
+    /// # Safety
+    /// An open list; live resources of the kinds asked for, `light` open to unordered access and the others
+    /// to be read by compute shaders; `cells` names the picture's cells, `exposed` 8 bytes, if there.
+    unsafe fn record(&self, device: &ID3D12Device, l: &ID3D12GraphicsCommandList, given: &Given, light: &ID3D12Resource, cells: u64, strength: f32, between: impl Fn()) {
+        // SAFETY: a plain query on a live resource.
+        let d = unsafe { given.normals.GetDesc() };
+        let size = [d.Width as u32, d.Height];
+        let words = words(given.camera, strength, given.exposed.is_some(), size);
+        let slot = self.next.fetch_add(1, Relaxed) % (VIEWS / 3) * 3;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((slot + at) * self.step) as usize };
+        let read = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: the caller's; slots of our heap; live objects of ours. (A null view reads zeros.)
+        unsafe {
+            let theirs = given.title.map_or(FORMAT, |t| t.GetDesc().Format);
+            device.CreateShaderResourceView(given.normals, Some(&read(DXGI_FORMAT_R8G8B8A8_UNORM)), cpu(0));
+            device.CreateShaderResourceView(given.title, Some(&read(theirs)), cpu(1));
+            device.CreateUnorderedAccessView(light, None::<&ID3D12Resource>, None, cpu(2));
+            for (at, r) in [Some(given.normals), given.title, Some(light)].into_iter().enumerate() {
+                crate::shows::wrote(cpu(at as u32), r, "as a view of the leads' page's light");
+            }
+            l.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            l.SetComputeRootSignature(&self.root);
+            l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) });
+            // (Not read where it is not there; some buffer all the same.)
+            l.SetComputeRootShaderResourceView(2, given.exposed.unwrap_or(cells));
+            l.SetComputeRootUnorderedAccessView(3, cells);
+            l.SetComputeRootUnorderedAccessView(4, self.said.GetGPUVirtualAddress());
+            l.SetPipelineState(&self.measure);
+            l.Dispatch(1, 1, 1);
+            between();
+            l.SetPipelineState(&self.shine);
+            l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        }
     }
 }
 
-fn words(numbers: Numbers, own: [Option<[f32; 4]>; LIGHTS]) -> [u32; WORDS] {
-    let own = own.into_iter().flat_map(|l| l.unwrap_or_default().map(f32::to_bits));
+/// How our light rests: what `LAYOUT_SHADER_RESOURCE` is in the older terms.
+const RESTS: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+
+/// The constants as the shaders read them. Without a camera the light comes from above.
+fn words(camera: Option<[[f32; 4]; 4]>, strength: f32, exposed: bool, size: [u32; 2]) -> [u32; WORDS] {
+    let m = camera.filter(|m| m.iter().flatten().all(|v| v.is_finite())).unwrap_or([[0.0; 4], [0.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0; 4]]);
+    let row = |k: usize, w: u32| [m[k][0].to_bits(), m[k][1].to_bits(), m[k][2].to_bits(), w];
     let mut words = [0; WORDS];
-    words.iter_mut().zip(numbers.into_iter().chain(own)).for_each(|(to, v)| *to = v);
+    let rows = [row(0, strength.to_bits()), row(1, exposed.into()), row(2, 0), [size[0], size[1], 0, 0]];
+    words.iter_mut().zip(rows.into_iter().flatten()).for_each(|(to, v)| *to = v);
     words
 }
 
-/// Records, in `list`: the entries `numbers` of the table at `offset` of `buffer` copied to the place `look` of
-/// [`back`]; then those of no strength given what `own` has for them. The table is one shaders write
-/// (`gpu`: its address on the card), the list holds it. Whether it left its own compute state on the list.
-pub(crate) fn light(list: &HostList, buffer: &ID3D12Resource, offset: u64, gpu: u64, numbers: Numbers, own: [Option<[f32; 4]>; LIGHTS], look: Option<usize>) -> bool {
-    let pass = own.iter().any(Option::is_some).then(pass).flatten();
-    let look = look.and_then(|at| Some((at, back()?)));
-    if pass.is_none() && look.is_none() {
-        return false;
+/// Our light for a draw in `list` on the page's frame `frames`, and whether a pass was recorded for it now
+/// (which leaves the list with state of its own). One a frame, list and image of normals.
+pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D12Resource, bool), &'static str> {
+    let host = crate::host::host().ok_or("no card")?;
+    let pass = pass().ok_or("our pass could not be made")?;
+    let (cells, ..) = crate::ambient::around().ok_or("the picture is not measured (the indirect light's stand-in is off)")?;
+    // SAFETY: a plain query on a live resource.
+    let d = unsafe { given.normals.GetDesc() };
+    let light = pass.light(&host.device, d.Width, d.Height).map_err(|_| "no memory for our light")?;
+    let mut v = visit();
+    step(&mut v, frames);
+    if let Some(at) = v.looked.filter(|at| frames >= at + DONE_AFTER) {
+        v.looked = None;
+        // SAFETY: mapped as long as the pass lives; the card wrote it frames ago.
+        let [behind, theirs, [one_over, pre, mean, ours], [black, ..]] = unsafe { pass.read.read_volatile() };
+        tracing::info!(
+            "the leads' page, frame {at}: backdrop {:.4} {:.4} {:.4} | the title's indirect light {:.5} {:.5} {:.5}, ours {ours:.4} | one over the pre-exposure {one_over:.6}, pre-exposure {pre:.6} | \
+             the picture's mean {mean:.4}, {:.0}% of it black | surfaces face the camera by {:+.2} | {} draws lit so far",
+            behind[0], behind[1], behind[2], theirs[0], theirs[1], theirs[2], black * 100.0, theirs[3], v.draws
+        );
     }
-    let l = &list.list;
+    let key = (list.id(), given.normals.as_raw() as usize);
+    if v.made == key {
+        return Ok((light, false));
+    }
+    v.made = key;
+    let look = frames == LOOK_AT;
+    if look {
+        v.looked = Some(frames);
+    }
+    drop(v);
+    list.keep(&light);
+    list.keep(cells);
+    list.keep(given.normals);
+    if let Some(title) = given.title {
+        list.keep(title);
+    }
+    crate::cardzones::own(list, "layer: the leads' page's light");
     list.note_gpu_work();
     crate::barriers::everything(list);
-    if let Some((at, back)) = look {
-        for (n, number) in numbers.into_iter().enumerate() {
-            let to = at as u64 * ENTRIES_BYTES + n as u64 * MIXED_BYTES;
-            // SAFETY: an open list; both ranges lie in their live buffers (the caller's word for the table).
-            unsafe { l.CopyBufferRegion(&back.0, to, buffer, offset + u64::from(number) * MIXED_BYTES, MIXED_BYTES) };
-        }
+    let [open, close] = crate::barriers::srv_to_uav_around(&light);
+    let l = &list.list;
+    // SAFETY: an open list; the title's draw is about to read the normals and its light, so they are in a
+    // layout shaders read (the caller asked the list); ours is opened here; the cells are the stand-in's.
+    unsafe {
+        crate::barriers::record_textures(l, &[open]);
+        pass.record(&host.device, l, given, &light, cells.GetGPUVirtualAddress(), level() * rise(frames), || crate::barriers::everything(list));
+        crate::barriers::record_textures(l, &[close]);
         crate::barriers::everything(list);
-    }
-    let Some(pass) = pass else { return false };
-    // SAFETY: an open list; the table takes unordered access (the caller's word), and nothing before still uses
-    // it (the barrier).
-    unsafe { pass.record(l, gpu, &words(numbers, own)) };
-    crate::barriers::everything(list);
-    true
-}
-
-impl Pass {
-    /// # Safety
-    /// An open list; `gpu` names a table shaders may write, 512 entries or as many as the numbers in `words` reach.
-    unsafe fn record(&self, l: &ID3D12GraphicsCommandList, gpu: u64, words: &[u32; WORDS]) {
-        // SAFETY: the caller's; live objects of ours.
-        unsafe {
-            l.SetComputeRootSignature(&self.root);
-            l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-            l.SetComputeRootUnorderedAccessView(1, gpu);
-            l.SetPipelineState(&self.pipeline);
-            l.Dispatch(1, 1, 1);
+        if look {
+            l.CopyBufferRegion(&pass.back, 0, &pass.said, 0, SAID_BYTES);
         }
     }
+    Ok((light, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn record(flags: u32, strength: f32, least: f32, most: f32) -> Record {
-        let mut bytes = [0u8; RECORD_BYTES as usize];
-        for (at, v) in [(32, 1.0f32), (36, 0.5), (40, 0.25), (44, strength), (72, least), (76, most)] {
-            bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    #[test]
+    fn the_page_is_told_by_what_is_missing_and_left_at_once() {
+        // (The one test that moves the count.)
+        let mut most = 0;
+        for _ in 0..50 {
+            // A street or a room: both programs in each frame.
+            note_role(Role::Radiance);
+            assert!(!waiting() && shown(QUIET.load(Relaxed)).is_none());
+            note_role(Role::Air);
+            note_role(Role::Resolve);
         }
-        bytes[64..68].copy_from_slice(&flags.to_le_bytes());
-        Record::read(&bytes)
-    }
-
-    #[test]
-    fn a_light_gets_its_own_strength_within_its_bounds() {
-        let strength = |r: Record, range| r.own(range).map(|v| v[3]);
-        assert_eq!(record(0x80, 40.0, 0.0, 1000.0).own([0.0; 2]), Some([1.0, 0.5, 0.25, 40.0]));
-        assert_eq!(strength(record(0x80, 40.0, 0.0, 10.0), [0.0; 2]), Some(10.0));
-        assert_eq!(strength(record(0x81, 40.0, 60.0, 90.0), [0.0; 2]), Some(60.0));
-        assert_eq!(strength(record(0x82, 40.0, 0.0, 0.5), [0.0; 2]), Some(20.0));
-        assert_eq!(strength(record(0x100, 40.0, 0.0, 0.0), [0.0, 2.0]), Some(80.0));
-        assert_eq!(strength(record(0x100, 40.0, 0.0, 0.0), [0.5, 2.0]), Some(20.0));
-        assert_eq!(strength(record(0x100, 40.0, 0.0, 0.0), [0.0; 2]), Some(40.0));
-        assert_eq!(strength(record(0, 40.0, 50.0, 60.0), [1.0; 2]), Some(40.0));
-    }
-
-    #[test]
-    fn a_light_that_is_off_or_unsound_is_left() {
-        assert_eq!(record(0, 0.0, 0.0, 1000.0).own([1.0; 2]), None);
-        assert_eq!(record(0x80, 0.0, 0.0, 1000.0).own([1.0; 2]), None);
-        assert_eq!(record(0x80, f32::NAN, 0.0, 1000.0).own([1.0; 2]), None);
-        assert_eq!(record(0x100, -1.0, 0.0, 0.0).own([1.0; 2]), None);
-    }
-
-    #[test]
-    fn the_newest_table_at_an_address_is_the_one_found() {
-        let mut all = [Mixed::default(); 16];
-        for n in 1..=20u64 {
-            keep(&mut all, Mixed { table: n, records: n * 10, ..Default::default() });
+        for _ in 0..PAGE + 9 {
+            note_role(Role::Radiance);
+            most = most.max(shown(QUIET.load(Relaxed)).map_or(0, |f| f + 1));
         }
-        keep(&mut all, Mixed { table: 18, records: 7, ..Default::default() });
-        assert_eq!((all[0].table, all[0].records), (18, 7));
-        assert_eq!(all.iter().filter(|m| m.table == 18).count(), 1);
-        assert_eq!(all.iter().map(|m| m.table).min(), Some(5));
-    }
-
-    #[test]
-    fn lights_are_seen_to_once_a_frame_and_looked_at_once_a_stay() {
-        let mut stay = Stay { last: u64::MAX, frames: 0, seen: Vec::new(), looks: Vec::new() };
-        let (one, two) = ((0x1000, [1; LIGHTS]), (0x1000, [2; LIGHTS]));
-        for from in [100, 500] {
-            for frame in from..from + 40 {
-                let look = (frame == from + 9).then_some(0);
-                assert_eq!(step(&mut stay, frame, one), Some(look), "{frame}");
-                assert_eq!(step(&mut stay, frame, one), None);
-                // Another view in the same frame is seen to as well.
-                assert_eq!(step(&mut stay, frame, two), Some(look), "{frame}");
-            }
+        assert_eq!(most, 10);
+        assert!(waiting());
+        note_exposure();
+        assert!(shown(QUIET.load(Relaxed)).is_none());
+        for _ in 0..PAGE {
+            note_role(Role::Radiance);
         }
+        assert_eq!(shown(QUIET.load(Relaxed)), Some(0));
+        note_role(Role::Resolve);
+        assert!(shown(QUIET.load(Relaxed)).is_none());
     }
 
     #[test]
-    fn the_constants_are_as_the_shader_reads_them() {
-        let mut own = [None; LIGHTS];
-        own[1] = Some([1.0, 2.0, 3.0, 4.0]);
-        let words = words([10, 11, 12, 13, 14, 15, 16, 17], own);
-        assert_eq!(words[..8], [10, 11, 12, 13, 14, 15, 16, 17]);
-        assert_eq!(words[8..12], [0; 4]);
-        assert_eq!(words[12..16], [1.0f32, 2.0, 3.0, 4.0].map(f32::to_bits));
-        assert_eq!(words[16..], [0; 24]);
-        crate::host::compile(SOURCE, s!("lights"), s!("cs_5_1")).expect("the shader compiles");
+    fn the_light_comes_up_and_the_switch_is_a_multiple() {
+        assert!(rise(0) <= 0.05 && rise(RISE - 1) == 1.0 && rise(1000) == 1.0);
+        assert_eq!([None, Some("0"), Some(" 1.5 "), Some("x"), Some("NaN"), Some("-3"), Some("99")].map(parse), [1.0, 0.0, 1.5, 1.0, 1.0, 0.0, 8.0]);
     }
 
-    /// On the card: a light of no strength gets its own, and any other entry stays.
     #[test]
-    fn only_lights_of_no_strength_are_given_theirs_on_a_card() {
-        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::Common::*};
-        use windows::core::Interface;
-        type Table = [[f32; 4]; 64];
-        const BYTES: u64 = size_of::<Table>() as u64;
-        let mut entries: Table = [[9.0, 9.0, 9.0, 7.0]; 64];
-        entries[3] = [0.0; 4];
-        entries[5] = [0.5, 0.5, 0.5, 2.0];
-        entries[6] = [0.0, 0.0, 0.0, f32::NAN];
-        entries[7] = [0.0; 4];
-        let words = words([3, 5, 6, 7, 8, 9, 10, 11], std::array::from_fn(|n| (n != 3).then_some([1.0, 2.0, 3.0, 40.0])));
-        // SAFETY: plain creations and one submission waited for, on a device of the test's own; every buffer holds
-        // a table and lives until then.
-        let got = unsafe {
+    fn a_visit_begins_where_the_count_goes_back() {
+        let mut v = Visit { frames: u32::MAX, made: (0, 0), draws: 0, said: false, looked: None };
+        step(&mut v, 0);
+        (v.said, v.made, v.draws) = (true, (1, 2), 3);
+        step(&mut v, 0);
+        assert!(v.said && v.made == (1, 2));
+        step(&mut v, 1);
+        assert!(v.said && v.made == (0, 0) && v.draws == 3);
+        step(&mut v, 0);
+        assert!(!v.said && v.draws == 0);
+    }
+
+    /// The title's packing of a normal, the other way about.
+    fn packed(n: [f32; 3]) -> [u8; 4] {
+        let sum = n.iter().map(|v| v.abs()).sum::<f32>();
+        let [x, y, z] = n.map(|v| v / sum);
+        let (x, y) = if z < 0.0 { ((1.0 - y.abs()) * x.signum(), (1.0 - x.abs()) * y.signum()) } else { (x, y) };
+        let bits = |v: f32| ((v + 1.0) * 0.5 * 4095.0).round() as u32;
+        let all = bits(x) | bits(y) << 12;
+        [77, all as u8, (all >> 8) as u8, (all >> 16) as u8]
+    }
+
+    fn half(h: u16) -> f32 {
+        let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023) / 1024.0);
+        (if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) }) * if h >> 15 == 1 { -1.0 } else { 1.0 }
+    }
+
+    /// On the card: what faces the camera is lit several times what faces away, by the backdrop's own light
+    /// whatever is before one edge of it, and nothing is lit at no strength.
+    #[test]
+    fn the_leads_are_lit_by_the_way_they_face_on_a_card() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        const SIDE: usize = 64;
+        const CELLS: usize = 64 * 36;
+        type Normals = [[[u8; 4]; SIDE]; SIDE];
+        type Cells = [[f32; 4]; CELLS];
+        type Out = [[[u16; 4]; SIDE]; SIDE];
+        const NORMALS_BYTES: u64 = size_of::<Normals>() as u64;
+        const CELLS_BYTES: u64 = size_of::<Cells>() as u64;
+        const OUT_BYTES: u64 = size_of::<Out>() as u64;
+        // The camera looks along +y; z is up.
+        let camera = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [9.0, 9.0, 9.0, 1.0]];
+        let ways = [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-0.6, -0.64, 0.48]];
+        let normals: Normals = std::array::from_fn(|y| std::array::from_fn(|x| packed(ways[y / 32 * 2 + x / 32])));
+        let cells: Vec<[f32; 4]> = (0..CELLS)
+            .map(|c| match (c % 64, c / 64) {
+                (0..8, 0..10) => [5.0, 5.0, 5.0, 1.0],
+                (20..44, 6..) => [0.0, 0.0, 0.0, 1.0],
+                _ => [0.12, 0.08, 0.14, 1.0],
+            })
+            .collect();
+        let behind = 0.2126 * 0.12 + 0.7152 * 0.08 + 0.0722 * 0.14;
+        // SAFETY: plain creations and submissions waited for, on a device of the test's own; everything a list
+        // names lives until its submission is done.
+        let (lit, dark, said) = unsafe {
             let mut device: Option<ID3D12Device> = None;
             if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 return;
             }
             let device = device.unwrap();
-            let buffer = |kind, state, flags| {
+            let make = |kind, desc: D3D12_RESOURCE_DESC, state| {
                 let mut made: Option<ID3D12Resource> = None;
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: BYTES,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    Flags: flags,
-                    ..Default::default()
-                };
                 let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
                 device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
                 made.unwrap()
             };
-            let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
-            let table = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+            let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let buffer = |kind, bytes, state, flags| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: one,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                make(kind, desc, state)
+            };
+            let texture = |format, flags, state| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: SIDE as u64,
+                    Height: SIDE as u32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: one,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                make(D3D12_HEAP_TYPE_DEFAULT, desc, state)
+            };
+            let (up, down) = (D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK);
+            let (none, uav) = (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let (dest, open) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let from = buffer(up, NORMALS_BYTES + CELLS_BYTES + 8, D3D12_RESOURCE_STATE_GENERIC_READ, none);
             let mut at = std::ptr::null_mut();
-            up.Map(0, None, Some(&mut at)).unwrap();
-            at.cast::<Table>().write_unaligned(entries);
+            from.Map(0, None, Some(&mut at)).unwrap();
+            let at = at.cast::<u8>();
+            at.cast::<Normals>().write_unaligned(normals);
+            std::ptr::copy_nonoverlapping(cells.as_ptr().cast::<u8>(), at.add(NORMALS_BYTES as usize), CELLS_BYTES as usize);
+            at.add((NORMALS_BYTES + CELLS_BYTES) as usize).cast::<[f32; 2]>().write_unaligned([4.0, 0.25]);
+            let image = texture(DXGI_FORMAT_R8G8B8A8_TYPELESS, none, dest);
+            let card = buffer(D3D12_HEAP_TYPE_DEFAULT, CELLS_BYTES, dest, uav);
+            let light = texture(FORMAT, uav, open);
+            let out = buffer(down, OUT_BYTES, dest, none);
+            let said = buffer(D3D12_HEAP_TYPE_DEFAULT, SAID_BYTES, open, uav);
+            let said_back = buffer(down, SAID_BYTES, dest, none);
+            let pass = Pass::new(&device, said.clone(), said_back.clone()).expect("the pass");
             let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
-            let moved = |before, after| {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let moved = |list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, before, after| {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
                         Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: std::mem::transmute_copy(&table),
+                            pResource: std::mem::transmute_copy(r),
                             Subresource: 0,
                             StateBefore: before,
                             StateAfter: after,
                         }),
                     },
                     ..Default::default()
-                }])
+                }]);
             };
-            list.CopyBufferRegion(&table, 0, &up, 0, BYTES);
-            moved(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            // (Kept until the card is done: a list holds no pipeline.)
-            let pass = make(&device).expect("the pass");
-            pass.record(&list, table.GetGPUVirtualAddress(), &words);
-            moved(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            list.CopyBufferRegion(&back, 0, &table, 0, BYTES);
-            list.Close().unwrap();
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            queue.Signal(&fence, 1).unwrap();
-            // (No event: this waits.)
-            fence.SetEventOnCompletion(1, Default::default()).unwrap();
-            back.Map(0, None, Some(&mut at)).unwrap();
-            at.cast::<Table>().read_unaligned()
+            let place = |r: &ID3D12Resource, format, pitch| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: SIDE as u32, Height: SIDE as u32, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let whole = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut runs = Vec::new();
+            for (n, strength) in [1.0f32, 0.0].into_iter().enumerate() {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                if n == 0 {
+                    list.CopyTextureRegion(&whole(&image), 0, 0, 0, &place(&from, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256), None);
+                    list.CopyBufferRegion(&card, 0, &from, NORMALS_BYTES, CELLS_BYTES);
+                    moved(&list, &image, dest, RESTS);
+                    moved(&list, &card, dest, open);
+                }
+                let given = Given { normals: &image, title: None, exposed: Some(from.GetGPUVirtualAddress() + NORMALS_BYTES + CELLS_BYTES), camera: Some(camera) };
+                pass.record(&device, &list, &given, &light, card.GetGPUVirtualAddress(), strength, || {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                });
+                moved(&list, &light, open, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                moved(&list, &said, open, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.CopyTextureRegion(&place(&out, FORMAT, 512), 0, 0, 0, &whole(&light), None);
+                list.CopyBufferRegion(&said_back, 0, &said, 0, SAID_BYTES);
+                moved(&list, &light, D3D12_RESOURCE_STATE_COPY_SOURCE, open);
+                moved(&list, &said, D3D12_RESOURCE_STATE_COPY_SOURCE, open);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, n as u64 + 1).unwrap();
+                // (No event: this waits.)
+                fence.SetEventOnCompletion(n as u64 + 1, Default::default()).unwrap();
+                let mut at = std::ptr::null_mut();
+                out.Map(0, None, Some(&mut at)).unwrap();
+                runs.push((at.cast::<Out>().read_unaligned(), pass.read.read_volatile()));
+                out.Unmap(0, None);
+            }
+            (runs[0].0, runs[1].0, runs[0].1)
         };
-        let mut want = entries;
-        want[3] = [1.0, 2.0, 3.0, 40.0];
-        want[6] = want[3];
-        assert_eq!(got, want);
+        let luma = |out: &Out, way: usize| {
+            let [r, g, b, _] = out[way / 2 * 32 + 16][way % 2 * 32 + 16].map(half);
+            (0.2126 * r + 0.7152 * g + 0.0722 * b) / behind
+        };
+        let [facing, away, right, corner] = [0, 1, 2, 3].map(|way| luma(&lit, way));
+        assert!((6.0..7.3).contains(&facing), "{facing}");
+        assert!((1.7..1.9).contains(&away), "{away}");
+        assert!((2.5..4.5).contains(&right), "{right}");
+        assert!(corner > facing * 0.9, "{corner}");
+        assert_eq!([0, 1, 2, 3].map(|way| luma(&dark, way)), [0.0; 4]);
+        assert!((said[0][3] - behind).abs() < 1e-4, "the darkest edge: {said:?}");
+        assert_eq!(said[1][..3], [0.0; 3]);
+        assert_eq!(said[2][..2], [4.0, 0.25]);
+        assert!((said[3][0] - 24.0 * 30.0 / CELLS as f32).abs() < 1e-3, "{said:?}");
     }
 }

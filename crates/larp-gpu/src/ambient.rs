@@ -136,8 +136,8 @@ pub(crate) struct Parts {
     pub(crate) hits: bool,
     /// A pixel program's part in a mirror's view (`crate::mirror`).
     pub(crate) mirror: Option<crate::mirror::Part>,
-    /// AURA: a program's part in the pause screen's view of the leads (`crate::studio`).
-    pub(crate) studio: Option<crate::studio::Part>,
+    /// AURA: a pixel program that lights one kind of material (`crate::studio`).
+    pub(crate) studio: bool,
 }
 
 impl Parts {
@@ -3050,7 +3050,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if level == 0.0 || once() == OnceMode::Ratio {
         words[STREET_AT] = 0;
     }
-    if level == 0.0 && role != Role::Miss {
+    // (Nor is what the last resolve added to be taken off a page that has none: `crate::studio`.)
+    if (level == 0.0 && role != Role::Miss) || (role == Role::Radiance && crate::studio::page().is_some()) {
         words[11] = 0;
     }
     words[12] = u32::from(chroma_scrub()) | u32::from(covered(outdoors)) << 1;

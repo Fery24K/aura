@@ -2411,6 +2411,23 @@ impl HostHeap {
         }
     }
 
+    /// AURA: makes slot `index` (a dynamic one) the view of `texture`, a 2D texture of ours with one mip.
+    pub(crate) fn texture_at(&self, index: u32, texture: &ID3D12Resource, format: DXGI_FORMAT) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: a slot of our heap, a live texture.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), self.write_cpu(index)) };
+        self.publish_slot(index);
+        self.set_shift(index, 0);
+        self.set_slot_shape(index, srv_desc_shape(Some(&desc), Some(texture)));
+        self.keep_shown(index, texture);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {

@@ -73,6 +73,21 @@ fn layout_holds(list: &HostList, resource: usize, ok: &[D3D12_BARRIER_LAYOUT]) -
     }
 }
 
+/// The layouts a texture can be read by shaders in.
+const READABLE: [D3D12_BARRIER_LAYOUT; 6] = [
+    D3D12_BARRIER_LAYOUT_COMMON,
+    D3D12_BARRIER_LAYOUT_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+];
+
+/// AURA: whether a stage of `t` reads the indirect light where `crate::studio` puts ours.
+pub(super) fn studio_reads(t: &crate::pipeline::Translated) -> bool {
+    t.used.iter().any(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == crate::studio::INDIRECT)
+}
+
 impl State {
     /// Which surfaces a dispatch of the reflections' miss program is of: its first root
     /// constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
@@ -129,6 +144,7 @@ impl State {
     /// After a dispatch of `p` of `role` (`crate::ambient`): the stand-in's passes, if they
     /// recorded anything; the next dispatch sets the title's root signature and pipeline again.
     pub(super) fn after_lighting(&mut self, list: &HostList, p: &HostPipeline, role: Role) {
+        crate::studio::note_role(role);
         if !crate::ambient::on(role) {
             crate::ambient::note_role(role, crate::ambient::RoleNote::Off);
             return;
@@ -448,96 +464,88 @@ impl State {
     /// mask names the image of its surfaces' colour; right before the sky is drawn into its
     /// lit image the light around is added there.
     pub(super) fn mirror_part(&mut self, list: &HostList, p: &HostPipeline) {
-        if let Some(stage) = p.stages.iter().find(|s| s.shader.lighting.studio == Some(crate::studio::Part::Light))
-            && self.studio_lights(list, stage)
+        if let Some(frames) = crate::studio::page()
+            && let Some(stage) = p.stages.iter().find(|s| s.shader.lighting.studio)
         {
-            self.host_compute_lost();
+            self.studio_light(list, stage, frames);
         }
         let Some(part) = p.stages.iter().find_map(|s| s.shader.lighting.mirror) else { return };
         match part {
             crate::mirror::Part::Mask => self.mirror_colour(p),
             crate::mirror::Part::Sky => {
                 if self.mirror_light(list) {
-                    self.host_compute_lost();
+                    // AURA: all of it, not the compute state alone: that pass draws, with a heap, a root
+                    // signature, a target and a viewport of its own, and the title's sky came next with them.
+                    self.after_foreign(list);
                 }
             }
         }
     }
 
-    /// AURA: the title's view that `stage` reads at `register` of its tables.
-    fn view_at(&self, stage: &crate::pipeline::host::Stage, compute: bool, kind: ResourceType, register: u32) -> Option<View> {
-        let u = stage.translated().used.iter().find(|u| u.kind == kind && u.root == RootType::Table && u.lower_bound == register)?;
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else { return None };
-        crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-    }
-
-    /// AURA: after a dispatch of `p`, if it is the title's light mixer: where its two tables are and what they
-    /// were made from (`crate::studio`).
-    pub(super) fn note_mix(&self, p: &HostPipeline) {
-        use crate::studio;
-        let Some(stage) = p.stages.first().filter(|s| s.shader.lighting.studio == Some(studio::Part::Mix)) else { return };
-        if !studio::on() {
-            return;
-        }
-        let range = match self.view_at(stage, true, ResourceType::Cbv, 26) {
-            Some(View::Constant(address, size)) if size >= 16 => {
-                let mut b = [0u8; 8];
-                crate::host::read_into((address + 8) as *const u8, &mut b);
-                [f32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])]
+    /// AURA: before a draw whose `stage` lights one kind of material on the page of the two leads, `frames`
+    /// into it (`crate::studio`): our light, for the draw's own list of views (`State::stage_lists`).
+    fn studio_light(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage, frames: u32) {
+        use crate::studio::{EXPOSED, Given, INDIRECT, NORMALS, light_fits, normals_fit, say};
+        let texture = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return Err("its table is not set") };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4).ok_or("no view")?;
+            let View::Shader(resource, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else { return Err("a view of no texture") };
+            if resource == 0 {
+                return Err("a null view");
             }
-            _ => [0.0; 2],
+            let texture = crate::resource::host_resource(resource as This).ok_or("a texture not on the card")?;
+            // SAFETY: a plain query on a live resource.
+            Ok((texture, unsafe { texture.GetDesc() }, layout_holds(list, resource, &READABLE)))
         };
-        let buffer = |kind, register| self.view_at(stage, true, kind, register).and_then(|v| crate::descriptor::host::buffer_range(&v));
-        for (records, table) in [(250, 17), (251, 18)] {
-            if let (Some((records, len)), Some((table, _))) = (buffer(ResourceType::Srv, records), buffer(ResourceType::Uav, table)) {
-                studio::note_mixed(studio::Mixed { table, records, len, range });
-            }
-        }
-    }
-
-    /// AURA: before a draw whose `stage` lights the pause screen's view of the leads (`crate::studio`). Whether
-    /// a pass of ours was recorded.
-    fn studio_lights(&self, list: &HostList, stage: &crate::pipeline::host::Stage) -> bool {
-        use crate::studio::{self, LIGHT_BYTES, LIGHTS, MIXED_BYTES, NUMBER_AT, RECORD_BYTES};
-        if !studio::on() {
-            return false;
-        }
-        let Some(View::Constant(lights, size)) = self.view_at(stage, false, ResourceType::Cbv, 5) else { return false };
-        let mut numbers = [0u32; LIGHTS];
-        for (n, number) in (0u64..).zip(&mut numbers) {
-            let (at, mut b) = (n * LIGHT_BYTES + NUMBER_AT, [0u8; 4]);
-            if at + 4 > u64::from(size) || !crate::host::read_into((lights + at) as *const u8, &mut b) {
-                return false;
-            }
-            *number = u32::from_le_bytes(b) & 0x1ff;
-        }
-        let Some((copy, table, len)) = self.view_at(stage, false, ResourceType::Srv, 55).and_then(|v| crate::descriptor::host::buffer_copy(&v)) else {
-            return false;
+        let (normals, theirs) = (texture(NORMALS), texture(INDIRECT));
+        let exposed = self.exposed(list, stage, EXPOSED, false);
+        let camera = crate::rtproxy::camera();
+        let made = match &normals {
+            _ if !stage.plan.lists || !studio_reads(stage.translated()) => Err("the program reads its light elsewhere"),
+            Err(why) => Err(*why),
+            Ok((_, d, _)) if !normals_fit(d) => Err("the normals are of another kind"),
+            Ok((.., false)) => Err("the normals are in another layout"),
+            Ok((normals, ..)) => crate::studio::light(
+                list,
+                frames,
+                &Given {
+                    normals,
+                    title: theirs.as_ref().ok().filter(|(_, d, readable)| *readable && light_fits(d)).map(|t| t.0),
+                    exposed: exposed.ok().map(|e| e.0),
+                    camera,
+                },
+            ),
         };
-        let bytes = (u64::from(numbers.into_iter().max().unwrap_or(0)) + 1) * MIXED_BYTES;
-        // SAFETY: a plain query on a live resource.
-        let written = unsafe { copy.buffer.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !copy.has_uploaded();
-        if len.min(copy.left(table)) < bytes || copy.gpu(table) % MIXED_BYTES != 0 || !written {
-            once!(len, bytes, written, "the leads' page: its table of lights is not one to write");
-            return false;
-        }
-        let frame = crate::frame::current();
-        let Some(look) = studio::enter(frame, table, numbers) else { return false };
-        let mixed = studio::mixed(table);
-        let records = numbers.map(|n| {
-            let (m, at, mut b) = (mixed?, u64::from(n) * RECORD_BYTES, [0u8; RECORD_BYTES as usize]);
-            (at + RECORD_BYTES <= m.len && crate::host::read_into((m.records + at) as *const u8, &mut b)).then(|| studio::Record::read(&b))
+        say(frames, || {
+            let of = |t: &Result<(&ID3D12Resource, D3D12_RESOURCE_DESC, bool), &str>| match t {
+                Ok((_, d, readable)) => format!("{}x{} format {} readable={readable}", d.Width, d.Height, d.Format.0),
+                Err(why) => (*why).to_owned(),
+            };
+            format!(
+                "{} | the title's indirect light there: {} | normals: {} | pre-exposure: {} | camera: {camera:?}",
+                match &made {
+                    Ok(_) => "the two are given our light".to_owned(),
+                    Err(why) => format!("left as it is ({why})"),
+                },
+                of(&theirs),
+                of(&normals),
+                exposed.err().unwrap_or("there")
+            )
         });
-        let range = mixed.map_or([0.0; 2], |m| m.range);
-        let own = records.map(|r| r.and_then(|r| r.own(range)));
-        copy.refresh(list, table, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::TableSrv, bytes));
-        if own.iter().any(Option::is_some) {
-            copy.gpu_writes(list, table, bytes);
+        let Ok((light, recorded)) = made else { return };
+        if recorded {
+            self.after_foreign(list);
         }
-        if look.is_some() {
-            studio::looked(frame, numbers, format!("table {table:#x} made by the mixer: {mixed:x?}; its records: {records:?}; ours: {own:?}"));
+        self.studio = Some(light);
+    }
+
+    /// AURA: after a draw of a few vertices while the title's indirect light is not put together: whether it
+    /// was the exposure's (`crate::studio`).
+    pub(super) fn note_exposure_ran(&self) {
+        let last = crate::pipeline::peek_host_pipeline(self.pipeline as This).and_then(|p| p.stages.last());
+        if last.is_some_and(|s| s.shader.hash == crate::ambient::exposure::PROGRAM) {
+            crate::studio::note_exposure();
         }
-        studio::light(list, &copy.buffer, copy.offset(table), copy.gpu(table), numbers, own, look)
     }
 
     /// The draw that makes a mirror view's material mask: the first 2D 8-bit colour texture
@@ -592,15 +600,7 @@ impl State {
         // The title's barriers put the lit image in the render-target layout for the sky's
         // draw; the colour was read by the mask's draw. Not drawn where the list's record says
         // otherwise (counted).
-        let readable = [
-            D3D12_BARRIER_LAYOUT_COMMON,
-            D3D12_BARRIER_LAYOUT_GENERIC_READ,
-            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
-            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
-            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
-        ];
-        if !layout_holds(list, lit, &[D3D12_BARRIER_LAYOUT_RENDER_TARGET]) || !layout_holds(list, colour, &readable) {
+        if !layout_holds(list, lit, &[D3D12_BARRIER_LAYOUT_RENDER_TARGET]) || !layout_holds(list, colour, &READABLE) {
             if MIRROR_HELD.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::info!("mirror light: a texture is in another layout here; held back (counted once)");
             }

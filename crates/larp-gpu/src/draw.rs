@@ -702,6 +702,8 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: SingleSlots,
+    /// AURA: our light for the draw being bound, in place of the indirect light it reads (`crate::studio`).
+    studio: Option<ID3D12Resource>,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -5954,6 +5956,7 @@ impl State {
             built_pool,
             lent,
             singles,
+            studio,
             list_views,
             byte_views,
             own_cache_list,
@@ -6069,6 +6072,7 @@ impl State {
             built.reuse();
         }
         *singles = SingleSlots::default();
+        *studio = None;
         list_views.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
@@ -6960,7 +6964,9 @@ impl State {
         // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
         self.mirror_part(list, p);
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        let bound = self.bind(list, p, false);
+        self.studio = None;
+        if !bound {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
@@ -8770,7 +8776,6 @@ impl State {
         {
             self.after_lighting(list, p, role);
         }
-        self.note_mix(p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -11493,7 +11498,9 @@ impl State {
                 }
                 At::Persistent(i) => self.persistent.get_mut(&i).map(Box::as_mut),
             };
-            let cacheable = cfg!(not(feature = "diagnostics")) && single_table_stage && picks.is_empty();
+            // AURA: ours in place of one entry, for this draw alone: in a list of its own, not to be found again.
+            let studio = self.studio.clone().filter(|_| !compute && slot == crate::studio::INDIRECT.0 && lighting::studio_reads(t));
+            let cacheable = cfg!(not(feature = "diagnostics")) && single_table_stage && picks.is_empty() && studio.is_none();
             let mut cached_own = None;
             let mut rebuilt = None;
             let stood;
@@ -11582,7 +11589,7 @@ impl State {
                     snapshot.entries[i] = record;
                 }
             }
-            let needs_own = !twins.is_empty() || !viewed.is_empty() || pack_shifts;
+            let needs_own = !twins.is_empty() || !viewed.is_empty() || pack_shifts || studio.is_some();
             let placed = built.placement(slot, at, reach, needs_own, cached_own);
             let own_start = if stood.is_some() && placed.is_none() {
                 let start = words.len();
@@ -11651,12 +11658,20 @@ impl State {
                             *w = word;
                         }
                     }
+                    if let Some(light) = &studio
+                        && let Some(w) = words.get_mut(start + crate::studio::INDIRECT.1 as usize / 8)
+                    {
+                        *w = state.single(heap_key, host)?;
+                        host.texture_at(*w, light, crate::studio::FORMAT);
+                        crate::studio::note_draw();
+                    }
                     Some(())
                 })?;
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
                     && single_table_stage
                     && twins.is_empty()
+                    && studio.is_none()
                     && (!viewed.is_empty() || pack_shifts)
                     && picks.is_empty()
                     && reach as usize <= len
@@ -13288,6 +13303,9 @@ impl State {
         if crate::ambient::exposure::wanted(count) {
             self.note_light(list);
         }
+        if count <= 6 && crate::studio::waiting() {
+            self.note_exposure_ran();
+        }
     }
 
     pub(crate) fn draw_indexed(
@@ -13886,7 +13904,6 @@ impl State {
             {
                 self.after_lighting(list, p, role);
             }
-            self.note_mix(p);
         } else {
             inc_drawn();
         }

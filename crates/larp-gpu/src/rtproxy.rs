@@ -229,6 +229,11 @@ pub(crate) fn note_camera(matrix: [[f32; 4]; 4]) {
     shift_to([matrix[3][0], matrix[3][1], matrix[3][2]]);
 }
 
+/// The camera [`note_camera`] had last.
+pub(crate) fn camera() -> Option<[[f32; 4]; 4]> {
+    *CAMERA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // AURA phase 2b: the grid for the shaders (`LARP_SOFT_RT_VOXELS`, `larp_shader::emit::SLOT_VOXELS`).
 // Each grid placed is written to the next of [`RING`] buffers in the upload heap and published;
 // the walks of the shadow programs march the published one. Its header's shift is the camera's
