@@ -1939,16 +1939,16 @@ fn build() -> Option<Pass> {
         .ok()
 }
 
-/// Whether the passes are made by a thread of ours and left out until they
-/// are (`LARP_AMBIENT_ASIDE=1`). Made by the list thread that first wants
-/// them, the seven creations took the driver as long as the title's own
-/// pipelines in a run with an empty cache, tens of seconds; the list threads
-/// behind it waited too, the submission they were translating stood at the
-/// head of the line, and the present behind it with the title's thread in it
-/// past the title's 30 s watchdog.
+/// Build on a worker by default. A synchronous driver creation on the list
+/// thread can hold up every submission behind it, especially with a cold cache.
+/// `LARP_AMBIENT_ASIDE=0` retains the synchronous path for diagnostics.
+fn aside_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value != Some(std::ffi::OsStr::new("0"))
+}
+
 fn aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_ASIDE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| aside_from(std::env::var_os("LARP_AMBIENT_ASIDE").as_deref()))
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -1961,10 +1961,11 @@ fn pass() -> Option<&'static Pass> {
             .name("darner-ambient".into())
             .spawn(|| {
                 let began = std::time::Instant::now();
-                PASS.get_or_init(build);
+                let ready = PASS.get_or_init(build).is_some();
                 tracing::info!(
                     ms = began.elapsed().as_millis() as u64,
-                    "the passes of the stand-in for the indirect light are made"
+                    ready,
+                    "background creation of the indirect light passes finished"
                 );
             });
         if let Err(e) = made {
@@ -2413,10 +2414,18 @@ pub(crate) mod exposure {
         .as_ref()
     }
 
-    /// `LARP_LIGHT_TRACE`: the file of the moments; none: no trace, and the exposure read for the log alone.
+    /// Detailed image capture is available in diagnostic builds only. A normal
+    /// build still samples exposure for its regular log without picture copies.
     fn trace_file() -> Option<&'static std::path::PathBuf> {
-        static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-        FILE.get_or_init(|| std::env::var_os("LARP_LIGHT_TRACE").filter(|f| !f.is_empty()).map(Into::into)).as_ref()
+        #[cfg(feature = "diagnostics")]
+        {
+            static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+            FILE.get_or_init(|| std::env::var_os("LARP_LIGHT_TRACE").filter(|f| !f.is_empty()).map(Into::into)).as_ref()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            None
+        }
     }
 
     /// Whether a draw of `count` vertices is to be looked at for the exposure's ([`note_texel`]) or the
@@ -2966,9 +2975,6 @@ pub(crate) fn spread_water(list: &HostList, views: &Views) -> bool {
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
-    let Some(pass) = pass() else {
-        return false;
-    };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
@@ -2989,6 +2995,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
+    // Do not start the driver work for roles that will not use these passes.
+    // Until the worker publishes them, leave the title's output untouched.
+    let Some(pass) = pass() else {
+        return false;
+    };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -4027,6 +4038,14 @@ mod on_a_card {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_passes_are_built_aside_by_default() {
+        use std::ffi::OsStr;
+        assert!(aside_from(None));
+        assert!(aside_from(Some(OsStr::new("1"))));
+        assert!(!aside_from(Some(OsStr::new("0"))));
+    }
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).

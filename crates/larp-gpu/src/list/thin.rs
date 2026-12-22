@@ -599,7 +599,7 @@ enum Pressure {
 }
 
 fn can_shed(logical: usize, physical: usize, background: usize) -> bool {
-    background == 0 && (logical <= 12 || (1..=6).contains(&physical))
+    background == 0 && (logical <= crate::host::small_cpu_threads() || (1..=6).contains(&physical))
 }
 
 fn translate_inline(defer: bool, rewriting: bool, pressure: impl FnOnce() -> Pressure) -> bool {
@@ -732,7 +732,7 @@ impl StreamPressure {
         if !can_shed(logical, physical, background) {
             return Pressure::Calm;
         }
-        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= 12 && streaming_boost_cap())
+        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= crate::host::small_cpu_threads() && streaming_boost_cap())
     }
 }
 
@@ -1981,22 +1981,19 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
     workers_first: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, Option<ClaimRanks>) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
     if pending.len() >= 16 {
-        // Pending holds the pointers live. Rank duplicates by their first slot.
-        let mut ranks = crate::host::FastMap::default();
-        ranks.reserve(pending.len());
-        for (rank, rec) in pending.iter().enumerate() {
-            ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
-        }
+        // The same index serves promotion and later claims. Keeping the
+        // recordings alive also prevents pointer keys from being reused.
+        let ranks = ClaimRanks::for_batch(pending).unwrap();
         let mut slots = vec![None; pending.len()];
         let mut ready = held(queue);
         for _ in 0..ready.queue.len() {
             let rec = ready.queue.pop_front().unwrap();
-            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+            if let Some(&(rank, _)) = ranks.0.get(&(Arc::as_ptr(&rec) as usize))
                 && !rec.done() && slots[rank].is_none()
             {
                 slots[rank] = Some(rec);
@@ -2011,12 +2008,12 @@ fn promote_pending(
             ready.queue.push_front(rec);
             remaining += 1;
         }
-        return (first, remaining.min(ready.idle));
+        return (first, remaining.min(ready.idle), Some(ranks));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0);
+        return (None, 0, None);
     }
     for rec in pending {
         if !rec.done()
@@ -2033,7 +2030,25 @@ fn promote_pending(
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
-    (first, wake)
+    (first, wake, None)
+}
+
+// Build once per large submission. Keeping the recordings alive prevents
+// pointer keys from being reused while workers change the ready queue.
+struct ClaimRanks(crate::host::FastMap<usize, (usize, Arc<Recording>)>);
+
+impl ClaimRanks {
+    fn for_batch(pending: &[Arc<Recording>]) -> Option<Self> {
+        if pending.len() < 16 {
+            return None;
+        }
+        let mut ranks = crate::host::FastMap::default();
+        ranks.reserve(pending.len());
+        for (rank, rec) in pending.iter().enumerate() {
+            ranks.entry(Arc::as_ptr(rec) as usize).or_insert_with(|| (rank, rec.clone()));
+        }
+        Some(Self(ranks))
+    }
 }
 
 // Only remove a live queue entry from this batch. Running jobs can
@@ -2045,6 +2060,7 @@ fn claim_pending(
     smallest: bool,
     active: usize,
     workers: usize,
+    ranks: Option<&ClaimRanks>,
 ) -> Option<Arc<Recording>> {
     if ready.is_empty() || smallest && active < workers {
         return None;
@@ -2054,6 +2070,24 @@ fn claim_pending(
     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
         && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
     {
+        return ready.remove(pos);
+    }
+    if !smallest && let Some(first) = pending.first()
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, first))
+    {
+        return ready.remove(pos);
+    }
+    if let Some(ranks) = ranks {
+        // The lightest recording may already be running. Searching READY once
+        // per pending recording then holds the admission lock for O(n*m) work.
+        // Scan the queue once using the batch index and keep the same tie order.
+        let pos = ready.iter().enumerate()
+            .filter_map(|(pos, rec)| {
+                let (rank, _) = ranks.0.get(&(Arc::as_ptr(rec) as usize))?;
+                (!rec.done()).then(|| ((if smallest { rec.remaining_work() } else { 0 }, *rank), pos))
+            })
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, pos)| pos)?;
         return ready.remove(pos);
     }
     let mut best = None;
@@ -2209,7 +2243,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         // Wake the pool with the entire promoted batch before considering
         // an inline claim. Rollback retains the original eager first claim.
         let smallest = steal_smallest();
-        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, smallest);
+        let (mut first, wake, ranks) = promote_pending(&mut pending, &READY, by_size, smallest);
         wake_workers(wake);
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
@@ -2242,7 +2276,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     check_ready = smallest && !ready.queue.is_empty();
                     claim_pending(
                         &mut ready.queue, &pending, smallest,
-                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire), ranks.as_ref(),
                     )
                 };
                 if let Some(rec) = claimed {
@@ -3809,7 +3843,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3857,19 +3891,57 @@ mod scheduler_tests {
             let other = job(false);
             let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
             held(&queue).queue.push_front(other.clone());
-            let (first, wake) = promote_pending(&mut pending, &queue, true, true);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, true, true);
             assert!(first.is_none());
             assert_eq!(wake, n);
             let ready = &mut held(&queue).queue;
-            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            let ranks = ClaimRanks::for_batch(&pending);
+            assert!(claim_pending(ready, &pending, true, 5, 6, ranks.as_ref()).is_none());
             assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
             for expected in &jobs[..2] {
-                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6, ranks.as_ref()).unwrap(), expected));
             }
             // Even if every spawn failed, the submitter makes progress.
-            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+            while claim_pending(ready, &pending, true, 0, 0, ranks.as_ref()).is_some() {}
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
+        }
+    }
+
+    #[test]
+    fn batch_claim_matches_scalar_order_with_running_and_duplicate_recordings() {
+        let mut seed = 41usize;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 12
+        };
+        for n in [0, 1, 15, 16, 17, 64, 120] {
+            for smallest in [false, true] {
+                for _ in 0..20 {
+                    let jobs: Vec<_> = (0..80).map(|_| {
+                        let r = job(true);
+                        r.handed_words.store((next() % 9) as u64, Release);
+                        r
+                    }).collect();
+                    let pending: Vec<_> = (0..n).map(|_| jobs[next() % 64].clone()).collect();
+                    let ranks = ClaimRanks::for_batch(&pending);
+                    let mut actual: VecDeque<_> = jobs.iter().filter(|_| next() % 3 != 0).cloned().collect();
+                    let len = actual.len();
+                    if len != 0 { actual.rotate_left(next() % len); }
+                    let mut expected = actual.clone();
+                    loop {
+                        let best = pending.iter().enumerate().filter_map(|(rank, r)| {
+                            expected.iter().position(|q| Arc::ptr_eq(q, r))
+                                .map(|pos| ((if smallest { r.remaining_work() } else { 0 }, rank), pos))
+                        }).min_by_key(|&(key, _)| key).map(|(_, pos)| pos);
+                        let want = best.and_then(|pos| expected.remove(pos));
+                        let got = claim_pending(&mut actual, &pending, smallest, 8, 8, ranks.as_ref());
+                        assert_eq!(got.as_ref().map(Arc::as_ptr), want.as_ref().map(Arc::as_ptr));
+                        if got.is_none() { break; }
+                    }
+                    assert!(actual.iter().map(Arc::as_ptr).eq(expected.iter().map(Arc::as_ptr)));
+                }
+            }
         }
     }
 
@@ -3881,6 +3953,7 @@ mod scheduler_tests {
             r
         }).collect();
         let ready = Mutex::new(VecDeque::from(jobs.clone()));
+        let ranks = ClaimRanks::for_batch(&jobs);
         let start = std::sync::Barrier::new(2);
         let claims = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -3889,7 +3962,7 @@ mod scheduler_tests {
             });
             start.wait();
             let mut claims: Vec<_> = std::iter::from_fn(|| {
-                claim_pending(&mut held(&ready), &jobs, true, 1, 1)
+                claim_pending(&mut held(&ready), &jobs, true, 1, 1, ranks.as_ref())
             }).collect();
             claims.extend(worker.join().unwrap());
             claims
@@ -3914,7 +3987,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3955,7 +4028,7 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+                    let (first, wake, _) = promote_pending(&mut pending, &queue, by_size, false);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
@@ -4003,7 +4076,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true, false);
+        let (first, wake, _) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);

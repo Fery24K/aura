@@ -631,20 +631,32 @@ struct Layers {
     last_eye: [f32; 3],
     /// Instances with cells in `still` that moved or went since.
     gone: u64,
+    /// Scratch storage reused between top levels.
+    moves: Vec<[f32; 3]>,
+    votes: HashMap<[i32; 3], u32>,
+    stands: Vec<(bool, Option<([f32; 3], bool)>)>,
+    add: Vec<usize>,
+    moving: Vec<usize>,
 }
 
 impl Layers {
     fn new() -> Self {
-        Layers { still: vec![0u64; 2 * WORDS], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0 }
+        Layers {
+            still: vec![0u64; 2 * WORDS], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0,
+            moves: Vec::new(), votes: HashMap::new(), stands: Vec::new(), add: Vec::new(), moving: Vec::new(),
+        }
     }
 
     /// How far the instances' space moved since the last top level: the move most of the
     /// instances agree on, near what the camera says; the camera's if few agree.
-    fn moved(&self, instances: &[[u32; 16]], eye: [f32; 3]) -> [f32; 3] {
+    fn moved(&mut self, instances: &[[u32; 16]], eye: [f32; 3]) -> [f32; 3] {
         const BIN: f32 = 0.02;
         let by_eye: [f32; 3] = std::array::from_fn(|k| eye[k] - self.last_eye[k]);
-        let mut moves: Vec<[f32; 3]> = Vec::with_capacity(instances.len());
-        let mut votes: HashMap<[i32; 3], u32> = HashMap::new();
+        let moves = &mut self.moves;
+        let votes = &mut self.votes;
+        moves.clear();
+        moves.reserve(instances.len());
+        votes.clear();
         for d in instances {
             // Of what is named often (a fence's pieces) the pairs say little.
             let Some(seen) = self.last.get(&name_of(d)).filter(|s| s.len() <= 8) else { continue };
@@ -678,7 +690,9 @@ impl Layers {
         }
         let offset = self.offset;
         // Each instance: whether it stands still, and what the still grid has of it.
-        let mut stands: Vec<(bool, Option<([f32; 3], bool)>)> = Vec::with_capacity(instances.len());
+        let stands = &mut self.stands;
+        stands.clear();
+        stands.reserve(instances.len());
         for d in instances {
             let at = place_of(d);
             let was: [f32; 3] = std::array::from_fn(|k| at[k] + moved[k]);
@@ -717,10 +731,16 @@ impl Layers {
             C[C_STILLS].fetch_add(1, Relaxed);
         }
         let offset = self.offset;
-        let pick = |still: bool| -> Vec<usize> { (0..instances.len()).filter(|&i| stands[i].0 == still && stands[i].1.is_none()).collect() };
-        let (add, moving) = (pick(true), pick(false));
+        let (add, moving) = (&mut self.add, &mut self.moving);
+        add.clear();
+        moving.clear();
+        for (i, &(still, kept)) in stands.iter().enumerate() {
+            if kept.is_none() {
+                if still { add.push(i) } else { moving.push(i) }
+            }
+        }
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
-        let added = fill_at(&mut self.still, origin, offset, &of(&add), bottoms);
+        let added = fill_at(&mut self.still, origin, offset, &of(add), bottoms);
         for (&i, p) in add.iter().zip(&added) {
             if *p != Placed::Missing {
                 let at = place_of(&instances[i]);
@@ -728,15 +748,43 @@ impl Layers {
             }
         }
         grid.copy_from_slice(&self.still);
-        let over = fill_at(grid, origin, offset, &of(&moving), bottoms);
+        let over = fill_at(grid, origin, offset, &of(moving), bottoms);
         let count = |v: &[Placed], what: Placed| v.iter().filter(|p| **p == what).count() as u64;
         C[C_ADDED].fetch_add(count(&added, Placed::Cells), Relaxed);
         C[C_MOVING].fetch_add(count(&over, Placed::Cells), Relaxed);
         C[C_MISSING].store(count(&added, Placed::Missing) + count(&over, Placed::Missing), Relaxed);
         let placed = stands.iter().filter(|s| s.1.is_some_and(|k| k.1)).count() as u64 + count(&over, Placed::Cells);
-        self.last.clear();
-        for (d, (_, kept)) in instances.iter().zip(stands) {
+        // Keep each surviving name's allocation across grids. The previous
+        // entries are no longer needed after matching, and a drive commonly
+        // reuses most names at the next top level.
+        self.last.values_mut().for_each(Vec::clear);
+        for (d, &(_, kept)) in instances.iter().zip(stands.iter()) {
             self.last.entry(name_of(d)).or_default().push(Seen { at: place_of(d), turn: turn_of(d), mask: d[12] >> 24, kept, found: false });
+        }
+        self.last.retain(|_, seen| {
+            // A name can briefly have hundreds of instances. Do not retain
+            // that peak allocation indefinitely after the scene changes.
+            let keep = seen.len().saturating_mul(4).max(32);
+            if seen.capacity() > keep {
+                seen.shrink_to(keep);
+            }
+            !seen.is_empty()
+        });
+        // A single unusually dense scene should not keep its peak scratch
+        // allocations alive throughout the rest of the session.
+        let keep = instances.len().saturating_mul(4).max(4096);
+        fn trim<T>(v: &mut Vec<T>, keep: usize) {
+            if v.capacity() > keep && v.len() < keep {
+                v.shrink_to(keep);
+            }
+        }
+        trim(&mut self.moves, keep);
+        trim(&mut self.stands, keep);
+        trim(&mut self.add, keep);
+        trim(&mut self.moving, keep);
+        let vote_keep = self.votes.len().saturating_mul(4).max(keep);
+        if self.votes.capacity() > vote_keep {
+            self.votes.shrink_to(vote_keep);
         }
         (placed, std::array::from_fn(|k| eye[k] - offset[k]))
     }
@@ -1186,6 +1234,60 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_reuse_scratch_and_release_a_large_peak() {
+        let eye = [1010.0, 2020.0, 0.0];
+        let (instances, bottoms) = scene(eye, [1012.25, 2020.75, 0.25]);
+        let mut layers = Layers::new();
+        let mut grid = vec![0u64; 2 * WORDS];
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        let stands = layers.stands.as_ptr();
+        let moves = layers.moves.as_ptr();
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        assert_eq!(stands, layers.stands.as_ptr());
+        assert_eq!(moves, layers.moves.as_ptr());
+        layers.moves.reserve(65536);
+        layers.votes.reserve(65536);
+        layers.stands.reserve(65536);
+        layers.add.reserve(65536);
+        layers.moving.reserve(65536);
+        layers.top(&mut grid, ORIGIN, &[], eye, &bottoms);
+        assert!(layers.moves.capacity() < 65536 && layers.votes.capacity() < 65536);
+        assert!(layers.stands.capacity() < 65536 && layers.add.capacity() < 65536 && layers.moving.capacity() < 65536);
+    }
+
+    #[test]
+    fn layers_reuse_live_name_storage_and_remove_departed_names() {
+        let eye = [0.0; 3];
+        let (instances, bottoms) = scene(eye, [0.0; 3]);
+        let mut layers = Layers::new();
+        let mut grid = vec![0u64; 2 * WORDS];
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        let departed = name_of(&instances[0]);
+        let surviving = name_of(&instances[1]);
+        let allocation = layers.last[&surviving].as_ptr();
+        layers.top(&mut grid, ORIGIN, &instances[1..], eye, &bottoms);
+        assert!(!layers.last.contains_key(&departed));
+        assert_eq!(layers.last[&surviving].as_ptr(), allocation);
+        assert!(layers.last[&surviving].iter().all(|seen| !seen.found));
+    }
+
+    #[test]
+    fn layers_release_excess_name_capacity_after_a_peak() {
+        let eye = [0.0; 3];
+        let (instances, bottoms) = scene(eye, [0.0; 3]);
+        let mut layers = Layers::new();
+        let mut grid = vec![0u64; 2 * WORDS];
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        let name = name_of(&instances[0]);
+        let seen = layers.last.get_mut(&name).unwrap();
+        seen.reserve(256);
+        let peak = seen.capacity();
+        layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+        assert!(layers.last[&name].capacity() < peak);
+    }
 
     #[test]
     fn half_floats_read_as_the_card_reads_them() {

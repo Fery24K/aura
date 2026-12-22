@@ -837,7 +837,7 @@ enum ReadBoost {
 // The automatic shared-core pool alone needs a priority escape. Respect
 // configured worker counts and dedicated background placement.
 fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
-    !explicit && threads <= 12 && ecores == 0
+    !explicit && threads <= larp_gpu::small_cpu_threads() && ecores == 0
         && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 

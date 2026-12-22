@@ -2174,6 +2174,25 @@ pub(crate) fn effective_frame_threads() -> usize {
     }
 }
 
+/// AURA: up to how many threads a processor counts as a small one (`LARP_SMALL_CPU_THREADS`, 12).
+/// The start script says 16 for the old 16-thread Xeons: their cores are slower than those of
+/// the 12-thread processors these rules were measured on.
+pub fn small_cpu_threads() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| small_cpu_from(std::env::var("LARP_SMALL_CPU_THREADS").ok().as_deref()))
+}
+
+fn small_cpu_from(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=64).contains(n)).unwrap_or(12)
+}
+
+#[test]
+fn a_small_processor_is_one_of_12_threads_unless_asked() {
+    for (asked, most) in [(None, 12), (Some("16"), 16), (Some(" 16 "), 16), (Some("0"), 12), (Some("x"), 12)] {
+        assert_eq!(small_cpu_from(asked), most, "{asked:?}");
+    }
+}
+
 /// Binds (`ecores_only = true`) or unbinds (`false`) the current background
 /// worker thread onto non-frame cores (E-cores on Intel hybrid CPUs).
 pub(crate) fn background_thread(ecores_only: bool) {
@@ -18510,6 +18529,7 @@ impl Meter {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         closing::line(frames);
+        let stages = crate::submitzones::stages(frames);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -18810,6 +18830,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            tracing::info!("submission stages (ms a frame, waits included): {stages}"); // AURA
             crate::cardzones::report();
             crate::rt::proxy_report(); // AURA: the ray tracing proxies' counts (phase 1)
             if let Some(report) = ON_EVERY_REPORT.get() {

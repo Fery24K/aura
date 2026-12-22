@@ -104,7 +104,7 @@ fn name(m: u8) -> &'static str {
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
+        let default = if crate::host::effective_frame_threads() <= crate::host::small_cpu_threads() {
             2usize
         } else {
             3usize

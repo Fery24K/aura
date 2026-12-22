@@ -134,6 +134,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REFLEX_WITH_XEFG",
     "LARP_REFLEX_CPU_SLEEP",
     "LARP_THIN_TRACE_MS",
+    // AURA: thread scheduling alone (`host::small_cpu_threads`).
+    "LARP_SMALL_CPU_THREADS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",

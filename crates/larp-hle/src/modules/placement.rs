@@ -905,7 +905,7 @@ fn title_priority_max() -> Option<i32> {
             }
         }
         let logical = effective_frame_threads();
-        if logical <= 12 {
+        if logical <= larp_gpu::small_cpu_threads() {
             tracing::info!(
                 max_priority = 1,
                 logical,

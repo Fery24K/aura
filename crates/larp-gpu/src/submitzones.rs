@@ -12,7 +12,9 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -89,6 +91,39 @@ thread_local! {
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
 }
 
+// AURA: where the "ms preparing" go, in every build and not only the profiler's: the time each
+// stage of a submission took on its thread, for the line under the frame rate ([`stages`]). What a
+// stage waits for counts as its own, and so does a place entered inside it.
+const STAGES: [&str; Place::Sync as usize + 1] = [
+    "lock", "plan", "blocked", "sweep", "begin", "write-watch", "steps", "preludes", "flush", "snapshots",
+    "pieces", "textures", "small", "before", "execute", "after", "waited-for",
+];
+static SPENT_NS: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
+
+thread_local! {
+    /// The stage of the submission this thread is in, and since when.
+    static SINCE: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+}
+
+/// Counts the stage that ends here and starts `next`; outside a submission nothing.
+fn stage(next: Option<Place>) {
+    let Some((ended, since)) = SINCE.get() else {
+        return;
+    };
+    let now = Instant::now();
+    if let Some(spent) = SPENT_NS.get(ended as usize) {
+        spent.fetch_add(now.duration_since(since).as_nanos() as u64, Relaxed);
+    }
+    SINCE.set(next.map(|place| (place, now)));
+}
+
+/// The stages since the last call, in ms a frame, the longest first; those under 0.05 left out.
+pub(crate) fn stages(frames: f64) -> String {
+    let mut all: Vec<_> = STAGES.iter().zip(&SPENT_NS).map(|(name, ns)| (*name, ns.swap(0, Relaxed) as f64 / 1e6 / frames)).collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    all.iter().filter(|(_, ms)| *ms >= 0.05).map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join(", ")
+}
+
 fn of(place: Place) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
@@ -129,30 +164,39 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission whose stages are counted ([`stage`]).
+    counted: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, counted: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, counted: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let counted = SINCE.get().is_none();
+    if counted {
+        SINCE.set(Some((Place::Lock, Instant::now())));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, counted };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, counted }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.counted {
+            stage(None);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +211,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    stage(Some(place));
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +237,21 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[test]
+fn the_stages_of_a_submission_are_counted_and_nothing_outside_one() {
+    let nap = || std::thread::sleep(std::time::Duration::from_millis(5));
+    to(Place::Sync);
+    nap();
+    assert!(SINCE.get().is_none(), "no submission, no stage");
+    let open = submission();
+    to(Place::Snapshots);
+    nap();
+    let inner = submission();
+    drop(inner);
+    assert!(SINCE.get().is_some_and(|(place, _)| place as usize == Place::Snapshots as usize), "the outer one goes on");
+    drop(open);
+    assert!(SINCE.get().is_none());
+    assert!(stages(1.0).contains("snapshots "));
 }
