@@ -154,6 +154,12 @@ fn step(v: &mut Visit, frames: u32) {
     }
 }
 
+/// Our one texture is made for `key`: what it held of other normals is gone, in every list.
+fn fill(v: &mut Visit, key: (u64, usize)) {
+    v.made.retain(|k| k.1 == key.1);
+    v.made.push(key);
+}
+
 /// Once a visit: what the title had there, and what is done or why not.
 pub(crate) fn say(frames: u32, text: impl FnOnce() -> String) {
     let mut v = visit();
@@ -453,7 +459,7 @@ pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D
         return Ok((light, false));
     }
     let views = Pass::views(&host.device).map_err(|_| "no room for our views")?;
-    v.made.push(key);
+    fill(&mut v, key);
     let look = frames == LOOK_AT;
     if look {
         v.looked = Some(frames);
@@ -531,6 +537,12 @@ mod tests {
         assert!(v.said && v.made == [(1, 2)]);
         step(&mut v, 1);
         assert!(v.said && v.made.is_empty() && v.draws == 3);
+        // Two lists of the same normals keep theirs; other normals take the texture from both.
+        fill(&mut v, (1, 7));
+        fill(&mut v, (2, 7));
+        assert_eq!(v.made, [(1, 7), (2, 7)]);
+        fill(&mut v, (1, 8));
+        assert_eq!(v.made, [(1, 8)]);
         step(&mut v, 0);
         assert!(!v.said && v.draws == 0);
     }
@@ -552,7 +564,9 @@ mod tests {
                     out_of_lists += 1;
                 }
             }
+            assert_eq!(out_of_lists, all, "one of them reads the light elsewhere");
         }
+        assert!(all > 0);
         println!("{all} programs, {out_of_lists} read the light out of the lists");
     }
 
