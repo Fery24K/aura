@@ -126,8 +126,9 @@ fn flat(d: &D3D12_RESOURCE_DESC) -> bool {
 /// A visit to the page: what was done in it last, and what is to be said.
 struct Visit {
     frames: u32,
-    /// The lists and the normals our texture was made in and from, in the frame `frames`.
-    made: Vec<(u64, usize)>,
+    /// The lists and the normals our texture was made in and from, in the frame `frames`, and the list's
+    /// count of texture writes then.
+    made: Vec<(u64, usize, u64)>,
     /// Draws given our light.
     draws: u32,
     said: bool,
@@ -155,7 +156,7 @@ fn step(v: &mut Visit, frames: u32) {
 }
 
 /// Our one texture is made for `key`: what it held of other normals is gone, in every list.
-fn fill(v: &mut Visit, key: (u64, usize)) {
+fn fill(v: &mut Visit, key: (u64, usize, u64)) {
     v.made.retain(|k| k.1 == key.1);
     v.made.push(key);
 }
@@ -434,14 +435,14 @@ fn words(camera: Option<[[f32; 4]; 4]>, strength: f32, exposed: bool, size: [u32
 }
 
 /// Our light for a draw in `list` on the page's frame `frames`, and whether a pass was recorded for it now
-/// (which leaves the list with state of its own). One a frame, list and image of normals.
+/// (which leaves the list with state of its own). One a frame, list and image of normals
+/// as it stands.
 pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D12Resource, bool), &'static str> {
     let host = crate::host::host().ok_or("no card")?;
     let pass = pass().ok_or("our pass could not be made")?;
     let (cells, ..) = crate::ambient::around().ok_or("the picture is not measured (the indirect light's stand-in is off)")?;
     // SAFETY: a plain query on a live resource.
     let d = unsafe { given.normals.GetDesc() };
-    let light = pass.light(&host.device, d.Width, d.Height).map_err(|_| "no memory for our light")?;
     let mut v = visit();
     step(&mut v, frames);
     if let Some(at) = v.looked.filter(|at| frames >= at + DONE_AFTER) {
@@ -454,7 +455,9 @@ pub(crate) fn light(list: &HostList, frames: u32, given: &Given) -> Result<(ID3D
             behind[0], behind[1], behind[2], theirs[0], theirs[1], theirs[2], black * 100.0, theirs[3], v.draws
         );
     }
-    let key = (list.id(), given.normals.as_raw() as usize);
+    // (Under the visit's lock, as the texture may be made again; and anew where the list wrote a texture since.)
+    let light = pass.light(&host.device, d.Width, d.Height).map_err(|_| "no memory for our light")?;
+    let key = (list.id(), given.normals.as_raw() as usize, list.texture_writes());
     if v.made.contains(&key) {
         return Ok((light, false));
     }
@@ -532,17 +535,17 @@ mod tests {
     fn a_visit_begins_where_the_count_goes_back() {
         let mut v = Visit { frames: u32::MAX, made: Vec::new(), draws: 0, said: false, looked: None };
         step(&mut v, 0);
-        (v.said, v.made, v.draws) = (true, vec![(1, 2)], 3);
+        (v.said, v.made, v.draws) = (true, vec![(1, 2, 0)], 3);
         step(&mut v, 0);
-        assert!(v.said && v.made == [(1, 2)]);
+        assert!(v.said && v.made == [(1, 2, 0)]);
         step(&mut v, 1);
         assert!(v.said && v.made.is_empty() && v.draws == 3);
         // Two lists of the same normals keep theirs; other normals take the texture from both.
-        fill(&mut v, (1, 7));
-        fill(&mut v, (2, 7));
-        assert_eq!(v.made, [(1, 7), (2, 7)]);
-        fill(&mut v, (1, 8));
-        assert_eq!(v.made, [(1, 8)]);
+        fill(&mut v, (1, 7, 0));
+        fill(&mut v, (2, 7, 0));
+        assert_eq!(v.made, [(1, 7, 0), (2, 7, 0)]);
+        fill(&mut v, (1, 8, 0));
+        assert_eq!(v.made, [(1, 8, 0)]);
         step(&mut v, 0);
         assert!(!v.said && v.draws == 0);
     }
