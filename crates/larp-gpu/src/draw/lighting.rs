@@ -64,13 +64,19 @@ static MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 /// layouts `ok` hold: the list's record of its layout says so, or it has no record of it
 /// (a texture of several subresources; as Darner, the title's order is trusted).
 fn layout_holds(list: &HostList, resource: usize, ok: &[D3D12_BARRIER_LAYOUT]) -> bool {
-    let Some(copy) = crate::resource::host_copy(resource as This) else { return false };
-    // (The base's `layout_of_now` by subresource: a texture of one subresource only.)
-    let layout = (copy.shape() == [1, 1, 1]).then(|| list.layout_of_now(&copy, 0)).flatten();
-    match layout {
-        Some(layout) => ok.iter().any(|l| l.0 as u32 == layout),
-        None => true,
+    match recorded_layout(list, resource) {
+        Ok(Some(layout)) => ok.iter().any(|l| l.0 as u32 == layout),
+        Ok(None) => true,
+        Err(()) => false,
     }
+}
+
+/// The layout the list's record has for `resource` (none: of several subresources), an error without a copy.
+/// What another list not submitted yet leaves it in is not in that record.
+fn recorded_layout(list: &HostList, resource: usize) -> Result<Option<u32>, ()> {
+    let copy = crate::resource::host_copy(resource as This).ok_or(())?;
+    // (The base's `layout_of_now` by subresource: a texture of one subresource only.)
+    Ok((copy.shape() == [1, 1, 1]).then(|| list.layout_of_now(&copy, 0)).flatten())
 }
 
 /// The layouts a texture can be read by shaders in.
@@ -495,7 +501,7 @@ impl State {
             }
             let texture = crate::resource::host_resource(resource as This).ok_or("a texture not on the card")?;
             // SAFETY: a plain query on a live resource.
-            Ok((texture, unsafe { texture.GetDesc() }, layout_holds(list, resource, &READABLE)))
+            Ok((texture, unsafe { texture.GetDesc() }, resource))
         };
         let (normals, theirs) = (texture(NORMALS), texture(INDIRECT));
         let exposed = self.exposed(list, stage, EXPOSED, false);
@@ -504,21 +510,22 @@ impl State {
             _ if !stage.plan.lists || !studio_reads(stage.translated()) => Err("the program reads its light elsewhere"),
             Err(why) => Err(*why),
             Ok((_, d, _)) if !normals_fit(d) => Err("the normals are of another kind"),
-            Ok((.., false)) => Err("the normals are in another layout"),
+            // (Not asked of the record, which v21 had against them on each visit: the title's own draw reads
+            // this texture here, and a layout that holds a pixel shader's read holds a compute shader's.)
             Ok((normals, ..)) => crate::studio::light(
                 list,
                 frames,
                 &Given {
                     normals,
-                    title: theirs.as_ref().ok().filter(|(_, d, readable)| *readable && light_fits(d)).map(|t| t.0),
+                    title: theirs.as_ref().ok().filter(|(_, d, r)| light_fits(d) && layout_holds(list, *r, &READABLE)).map(|t| t.0),
                     exposed: exposed.ok().map(|e| e.0),
                     camera,
                 },
             ),
         };
         say(frames, || {
-            let of = |t: &Result<(&ID3D12Resource, D3D12_RESOURCE_DESC, bool), &str>| match t {
-                Ok((_, d, readable)) => format!("{}x{} format {} readable={readable}", d.Width, d.Height, d.Format.0),
+            let of = |t: &Result<(&ID3D12Resource, D3D12_RESOURCE_DESC, usize), &str>| match t {
+                Ok((_, d, r)) => format!("{}x{} format {} texture {r:#x} recorded layout {:?} in list {}", d.Width, d.Height, d.Format.0, recorded_layout(list, *r), list.id()),
                 Err(why) => (*why).to_owned(),
             };
             format!(

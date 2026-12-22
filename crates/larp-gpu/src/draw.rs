@@ -7420,7 +7420,9 @@ impl State {
                 + stage.promoted_table_srvs.len()
                 + usize::from(stage.promoted_bundle.is_some())
                 + stage.promoted_cbvs.len();
+            // (Not where our light goes in place of one of them: for this draw alone.)
             let stage_cache_eligible = promoted_cache_on
+                && self.studio.is_none()
                 && promoted_read_only
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
@@ -10652,7 +10654,8 @@ impl State {
         steady_out: &mut bool,
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
-        let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
+        let can_cache_records =
+            kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache && self.studio.is_none();
         let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
             && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, &mut records_buf)
         {
@@ -10865,6 +10868,20 @@ impl State {
         } else {
             encoded_shape & 0x7F
         };
+        // AURA: ours in place of the indirect light, where the program reads it out of the lists
+        // (`stage_lists` has the other way; `crate::studio`).
+        if !uav
+            && !compute
+            && (table_slot, entry) == crate::studio::ENTRY
+            && base_shape == crate::studio::SHAPE
+            && let Some(light) = self.studio.clone()
+        {
+            *steady_out = false;
+            let slot = self.single(heap_key, host)?;
+            host.texture_at(slot, &light, crate::studio::FORMAT);
+            crate::studio::note_draw();
+            return Some((slot, 0));
+        }
         let words = if let Some(words) = pre_read {
             words
         } else {
@@ -11659,7 +11676,7 @@ impl State {
                         }
                     }
                     if let Some(light) = &studio
-                        && let Some(w) = words.get_mut(start + crate::studio::INDIRECT.1 as usize / 8)
+                        && let Some(w) = words.get_mut(start + crate::studio::ENTRY.1 as usize)
                     {
                         *w = state.single(heap_key, host)?;
                         host.texture_at(*w, light, crate::studio::FORMAT);

@@ -38,6 +38,9 @@ pub(crate) fn part(stage: &str, container: &[u8]) -> bool {
 /// Where those programs read the indirect diffuse light and the surfaces' normals: the table, the dword.
 pub(crate) const INDIRECT: (u8, u32) = (0, 1008);
 pub(crate) const NORMALS: (u8, u32) = (0, 1168);
+/// [`INDIRECT`] as the table and the entry, and the shape of the view there (a 2D texture of floats).
+pub(crate) const ENTRY: (u8, u32) = (INDIRECT.0, INDIRECT.1 / 8);
+pub(crate) const SHAPE: u8 = 2;
 /// And one over the pre-exposure with the pre-exposure (in the same table).
 pub(crate) const EXPOSED: u32 = 168;
 
@@ -528,6 +531,27 @@ mod tests {
         assert!(v.said && v.made == (0, 0) && v.draws == 3);
         step(&mut v, 0);
         assert!(!v.said && v.draws == 0);
+    }
+
+    /// The title's programs in the folder `LARP_STUDIO_PROGRAMS` (never in the repository): each is told by
+    /// its name, and where it reads the indirect light out of the lists, the view has the shape of ours.
+    #[test]
+    fn each_program_reads_the_light_where_ours_goes() {
+        let Some(folder) = std::env::var_os("LARP_STUDIO_PROGRAMS") else { return };
+        let (mut all, mut out_of_lists) = (0, 0);
+        for f in std::fs::read_dir(folder).unwrap() {
+            let c = std::fs::read(f.unwrap().path()).unwrap();
+            assert!(part("pixel", &c));
+            let host = larp_shader::emit::translate(&c).unwrap();
+            all += 1;
+            for &(_, slot, entry, shape) in &host.promoted_table_srvs {
+                if (slot, entry) == ENTRY {
+                    assert_eq!(shape, SHAPE);
+                    out_of_lists += 1;
+                }
+            }
+        }
+        println!("{all} programs, {out_of_lists} read the light out of the lists");
     }
 
     /// The title's packing of a normal, the other way about.
