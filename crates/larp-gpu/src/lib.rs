@@ -53,6 +53,7 @@ pub use ambient::units::{ask as ask_room_units, status as room_units_status};
 pub use ambient::{ask_estimator, ask_look, ask_look_part, ask_night_floor, ask_room_floor, ask_street};
 pub use lighttrace::mark as mark_light;
 mod mirror;
+mod studio;
 mod program_text;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.

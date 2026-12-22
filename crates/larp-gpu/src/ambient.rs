@@ -136,6 +136,8 @@ pub(crate) struct Parts {
     pub(crate) hits: bool,
     /// A pixel program's part in a mirror's view (`crate::mirror`).
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// AURA: a program's part in the pause screen's view of the leads (`crate::studio`).
+    pub(crate) studio: Option<crate::studio::Part>,
 }
 
 impl Parts {
@@ -144,6 +146,7 @@ impl Parts {
             ambient: (stage == "compute").then(|| role(container)).flatten(),
             hits: stage == "compute" && is_variant(container, HITS),
             mirror: (stage == "pixel").then(|| crate::mirror::part(container)).flatten(),
+            studio: crate::studio::part(stage, container),
         }
     }
 }

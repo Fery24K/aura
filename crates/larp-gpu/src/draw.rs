@@ -8770,6 +8770,7 @@ impl State {
         {
             self.after_lighting(list, p, role);
         }
+        self.note_mix(p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -13885,6 +13886,7 @@ impl State {
             {
                 self.after_lighting(list, p, role);
             }
+            self.note_mix(p);
         } else {
             inc_drawn();
         }

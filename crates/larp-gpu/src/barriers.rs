@@ -1819,6 +1819,14 @@ fn record_wait(list: &HostList, _wait: Wait, global: Global) {
     record(&list.list7, &[global], &[]);
 }
 
+/// AURA: all work before is done and seen by all work after. For a pass of ours that runs once a frame on
+/// one page of the title's (`crate::studio`); too much for more.
+pub(crate) fn everything(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    record(&list.list7, &[Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
