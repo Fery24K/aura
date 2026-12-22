@@ -1,4 +1,5 @@
-//! AURA: lone bright pixels taken out of the picture FSR upscales (`LARP_FIREFLY`).
+//! AURA: lone bright pixels taken out of the picture FSR or XeSS upscales (`LARP_FIREFLY`).
+//! What is said of FSR here holds for XeSS.
 //!
 //! Without hardware ray tracing the title's light near a window is noisy: indoors by day the
 //! outdoors behind the glass is hundreds of times brighter than the room, and the noisy passes
@@ -82,7 +83,7 @@ pub(crate) fn most() -> f32 {
         let v = std::env::var("LARP_FIREFLY").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(2.0);
         let v = if v.is_finite() && v > 0.0 { v.max(1.0) } else { 0.0 };
         if v > 0.0 {
-            tracing::info!(most = v, "FSR's input: lone bright pixels held to a multiple of their neighbours (LARP_FIREFLY)");
+            tracing::info!(most = v, "the upscaler's input: lone bright pixels held to a multiple of their neighbours (LARP_FIREFLY)");
         }
         v
     })
@@ -187,7 +188,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-        tracing::info!(size = format_args!("{}x{}", desc.Width, desc.Height), format = format.0, "FSR's input: the lone bright pixels pass's texture made");
+        tracing::info!(size = format_args!("{}x{}", desc.Width, desc.Height), format = format.0, "the upscaler's input: the lone bright pixels pass's texture made");
         *copy = Some(made.clone());
         Some(made)
     }

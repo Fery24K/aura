@@ -122,12 +122,18 @@ const ROLES: RoleTexts = RoleTexts {
     miss: Text::new(11, 0x3342_8CD1_26A0_2D00),
 };
 
+/// AURA: the programs that shade what a ray hit, one per material of the title (followed as
+/// [`RoleTexts::miss`] is). Over the title's archive it matched those 1,004 and no other.
+const HITS: Text = Text::new(21, 0x4F0A_0420_CE2B_D496);
+
 /// A program's parts in the stand-ins, found once when its container is first seen
 /// (`crate::pipeline` keeps them with the shader).
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Parts {
     /// A compute program's role here.
     pub(crate) ambient: Option<Role>,
+    /// AURA: it shades what a ray hit ([`HITS`]).
+    pub(crate) hits: bool,
     /// A pixel program's part in a mirror's view (`crate::mirror`).
     pub(crate) mirror: Option<crate::mirror::Part>,
 }
@@ -136,6 +142,7 @@ impl Parts {
     pub(crate) fn of(stage: &str, container: &[u8]) -> Self {
         Self {
             ambient: (stage == "compute").then(|| role(container)).flatten(),
+            hits: stage == "compute" && is_variant(container, HITS),
             mirror: (stage == "pixel").then(|| crate::mirror::part(container)).flatten(),
         }
     }
@@ -155,17 +162,17 @@ fn role_in(container: &[u8], t: &RoleTexts, alpha_on: bool) -> Option<Role> {
         Some(Role::Air)
     } else if alpha_on && t.alpha.is_in(container) {
         Some(Role::Alpha)
-    } else if is_miss(container, t.miss) {
+    } else if is_variant(container, t.miss) {
         Some(Role::Miss)
     } else {
         None
     }
 }
 
-/// The miss program's text, then the eight hex digits of a variant's hash and `_`.
-fn is_miss(container: &[u8], miss: Text) -> bool {
-    let n = miss.len();
-    miss.any_at(container, |at| {
+/// The program's text, then the eight hex digits of a variant's hash and `_`.
+fn is_variant(container: &[u8], text: Text) -> bool {
+    let n = text.len();
+    text.any_at(container, |at| {
         container.get(at + n..at + n + 9).is_some_and(|w| w[..8].iter().all(u8::is_ascii_hexdigit) && w[8] == b'_')
     })
 }
@@ -4425,6 +4432,11 @@ mod tests {
         assert_eq!(role(b"..ExMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..ExMiss_xx..ExMiss_de6b91a6_.."), Some(Role::Miss));
         assert_eq!(role(b"..ExMiss_de6b91a6"), None);
+        // The hit programs are told the same way; none of the names above is one.
+        let hits = Text::of(b"ExShadeHit_");
+        assert!(is_variant(b"ex_wall:ExShadeHit_f21e9178_Wrapped", hits));
+        assert!(!is_variant(b"ex_wall:ExShadeHit_Tiled_f21e9178_Wrapped", hits));
+        assert!(!Parts::of("compute", b"..ExMiss_de6b91a6_Wrapped..").hits);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

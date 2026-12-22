@@ -45,6 +45,11 @@ fn miss_left_out(keep: Option<bool>, rays_found: bool, estimated: impl FnOnce() 
     }
 }
 
+/// Whether the programs that shade ray hits are left out ([`State::ray_hits_left_out`]).
+fn hits_left_out(keep: bool, rays_found: bool) -> bool {
+    !keep && !rays_found
+}
+
 /// `LARP_RAYMISS_ESTIMATED=1` (off by default): the miss program runs with ray tracing off
 /// too, while the reflection stand-in follows it.
 fn miss_estimated_asked() -> bool {
@@ -104,6 +109,20 @@ impl State {
                     (miss_estimated_asked() && crate::ambient::specular_on() || crate::ambient::fill_asked())
                         && crate::ambient::on(Role::Miss)
                 },
+            )
+    }
+
+    /// AURA: whether this dispatch of `p` shades what the title's rays hit, left out when they
+    /// find nothing ([`crate::rt::rays_found`]): there is nothing to shade. The counts and the
+    /// hits it goes by are the card's; where a pass before it did not write them, they are what
+    /// the memory held before, and every GPU hang reported on GTX 16xx cards (39 of 39 whole logs)
+    /// was in the list these fill. `LARP_RT_HITS_KEEP=1` runs them.
+    pub(super) fn ray_hits_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        p.stages.first().is_some_and(|s| s.shader.lighting.hits)
+            && hits_left_out(
+                *KEEP.get_or_init(|| std::env::var("LARP_RT_HITS_KEEP").is_ok_and(|v| v.trim() == "1")),
+                crate::rt::rays_found(),
             )
     }
 
@@ -512,7 +531,14 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::miss_left_out;
+    use super::{hits_left_out, miss_left_out};
+
+    #[test]
+    fn hits_are_shaded_only_when_rays_find_something() {
+        assert!(hits_left_out(false, false));
+        assert!(!hits_left_out(false, true));
+        assert!(!hits_left_out(true, false));
+    }
 
     #[test]
     fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {

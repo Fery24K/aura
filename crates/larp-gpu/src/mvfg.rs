@@ -250,6 +250,9 @@ struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
+    /// Copies replaced by others of another shape: lists sent may still read them.
+    /// shortcut: kept until the context goes, release by fence if titles change shape often.
+    replaced: Vec<ID3D12Resource>,
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
@@ -382,6 +385,7 @@ impl Context {
                 picture,
                 depth: None,
                 vectors: None,
+                replaced: Vec::new(),
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
@@ -422,8 +426,10 @@ impl Context {
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(device, &like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(device, &like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            let depth = make_resource(device, &like(f.depth), HISTORY_REST, "the depth before")?;
+            let vectors = make_resource(device, &like(f.vectors), HISTORY_REST, "the motion vectors before")?;
+            let old = [history.depth.replace(depth), history.vectors.replace(vectors)];
+            history.replaced.extend(old.into_iter().flatten());
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {

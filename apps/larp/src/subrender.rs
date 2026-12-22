@@ -261,6 +261,7 @@ mod tests {
             assert!(!default_on(Some(v)));
         }
         assert_eq!([None, Some("off"), Some("yes")].map(default_on), [true, false, true]);
+        assert_eq!([None, Some(""), Some("0"), Some(" On "), Some("1")].map(asked_for), [false, false, false, true, true]);
     }
 
     #[test]
@@ -3025,9 +3026,15 @@ fn default_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
+fn asked_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+// AURA: this split and phase 11's are off unless asked for, as in v1.1.2. Every GPU hang reported
+// on GTX 16xx cards came from a build with both on; 18 hours of play without them had none.
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
@@ -3069,7 +3076,7 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| asked_for(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3561,7 +3568,7 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    if list == 0 || !lighting_split_enabled() {
+    if list == 0 {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
@@ -3698,7 +3705,7 @@ fn p11_wait_ready() {
 /// upon passing the semaphore wait (`lpt_exec_task` entry), while `P11-B`
 /// waits on `P11_READY` if `dep_sem` wasn't already signaled.
 fn inject_p11_split(list: usize, base: usize) -> bool {
-    if list == 0 || !p11_split_enabled() {
+    if list == 0 {
         return false;
     }
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`.

@@ -654,8 +654,10 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    // AURA: as for FSR, lone bright pixels out of the colour XeSS reads (`crate::firefly`).
+    let firefly = crate::firefly::before(list, state, color);
     let params = ExecuteParams {
-        color: color.as_raw(),
+        color: firefly.as_ref().map_or(color, |(copy, _)| copy).as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
@@ -678,6 +680,9 @@ pub(crate) fn dispatch(
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    if let Some((_, back)) = firefly {
+        crate::barriers::record_textures(&list.list, &[back]);
+    }
     let recorded = finish_attempt(s, result, Recorded { reset, jitter }, || {
         // The runtime may have recorded commands even on failure.
         state.after_foreign(list);

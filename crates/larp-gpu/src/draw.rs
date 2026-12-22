@@ -8690,6 +8690,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.ray_hits_left_out(p) {
+            once!("programs that shade ray hits left out: the title's rays find nothing here (LARP_RT_HITS_KEEP=1 runs them)");
+            return;
+        }
         if self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off (LARP_RAYMISS_KEEP=1 runs it)");
             return;
@@ -13556,6 +13560,10 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH && self.ray_hits_left_out(p) {
+            once!("programs that shade ray hits left out: the title's rays find nothing here (LARP_RT_HITS_KEEP=1 runs them)");
+            return true;
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off (LARP_RAYMISS_KEEP=1 runs it)");
