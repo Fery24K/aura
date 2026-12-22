@@ -26,12 +26,13 @@ use crate::ambient::Role;
 use crate::host::HostList;
 use crate::program_text::Text;
 
-/// The start of the names of the programs that light one kind of material ([`crate::program_text`]). All
-/// 120 of the title's read the views below at these places of their tables.
-const LIGHTS: Text = Text::new(25, 0x8462_F55F_6DBC_CD19);
+/// The starts of the names of the programs that light one kind of material ([`crate::program_text`]): those
+/// for tiles without the sun, and with it. All 240 of the title's read the views below at these places of
+/// their tables.
+const LIGHTS: [Text; 2] = [Text::new(25, 0x8462_F55F_6DBC_CD19), Text::new(19, 0x2F6F_9650_D804_6500)];
 
 pub(crate) fn part(stage: &str, container: &[u8]) -> bool {
-    stage == "pixel" && LIGHTS.is_in(container)
+    stage == "pixel" && LIGHTS.iter().any(|t| t.is_in(container))
 }
 
 /// Where those programs read the indirect diffuse light and the surfaces' normals: the table, the dword.
