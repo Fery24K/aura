@@ -275,6 +275,12 @@ fn options5_failure_is_distinct_from_an_insufficient_tier() {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    // The programs were translated for software rays: structures of the card would find nothing
+    // for them, and `rays_found` would take away the stand-ins that light the rooms (RTX cards).
+    if larp_shader::soft_rt() {
+        tracing::info!("host ray tracing: not used, the walks run in software (LARP_SOFT_RT)");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.

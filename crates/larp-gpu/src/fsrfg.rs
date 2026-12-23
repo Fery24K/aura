@@ -172,7 +172,7 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
 /// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
+pub(crate) fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
         || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }

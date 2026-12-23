@@ -15,10 +15,11 @@ pub enum Backend {
     Fsr,
     Xess,
     Mvfg,
+    Anr,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 4] = [Backend::Dlss, Backend::Fsr, Backend::Xess, Backend::Mvfg];
+    pub const ALL: [Backend; 5] = [Backend::Dlss, Backend::Fsr, Backend::Xess, Backend::Mvfg, Backend::Anr];
 
     /// From the setting's number (`frame_generator`).
     pub fn from_setting(value: f64) -> Option<Backend> {
@@ -35,6 +36,7 @@ impl Backend {
             Backend::Fsr => "FSR",
             Backend::Xess => "XeSS",
             Backend::Mvfg => "MVFG",
+            Backend::Anr => "ANR FG",
         }
     }
 }
@@ -125,7 +127,7 @@ pub enum DlssStack {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Live {
     /// By [`Backend`].
-    pub generators: [Result<Cap, Blocked>; 4],
+    pub generators: [Result<Cap, Blocked>; 5],
     /// What Auto generates with now.
     pub auto: Option<Backend>,
     pub dlss_stack: DlssStack,
@@ -139,7 +141,7 @@ pub struct Live {
 impl Default for Live {
     fn default() -> Self {
         Live {
-            generators: [Err(Blocked::NoUpscaler); 4],
+            generators: [Err(Blocked::NoUpscaler); 5],
             auto: None,
             dlss_stack: DlssStack::Native,
             running: None,
@@ -171,17 +173,23 @@ enum Xess {
     Idle { installed: bool },
 }
 
-/// `dlss`, `fsr` and `mvfg` are the most frames each generates to one of the game's.
-fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, mvfg: Result<u32, Blocked>, xess: Xess) -> Live {
-    let (dlss, fsr, mvfg) = if matches!(xess, Xess::Presents(_)) {
+/// `dlss`, `fsr`, `mvfg` and `anr` are the most frames each generates to one of the game's.
+fn assess(
+    dlss: Result<(u32, bool), Blocked>,
+    fsr: Result<u32, Blocked>,
+    [mvfg, anr]: [Result<u32, Blocked>; 2],
+    xess: Xess,
+) -> Live {
+    let (dlss, fsr, mvfg, anr) = if matches!(xess, Xess::Presents(_)) {
         // Keep a lasting reason, which a restart would not change.
         let out = |blocked: Option<Blocked>| Err(blocked.filter(|b| !b.restart()).unwrap_or(Blocked::XessChosen));
-        (out(dlss.err()), out(fsr.err()), out(mvfg.err()))
+        (out(dlss.err()), out(fsr.err()), out(mvfg.err()), out(anr.err()))
     } else {
         (
             dlss.map(|(most, known)| Cap { most: most + 1, known: known || most == MOST_GENERATED }),
             fsr.map(|most| Cap { most: most + 1, known: true }),
             mvfg.map(|most| Cap { most: most + 1, known: true }),
+            anr.map(|most| Cap { most: most + 1, known: true }),
         )
     };
     let xess = match xess {
@@ -190,7 +198,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, mvfg: R
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
     };
-    let generators = [dlss, fsr, xess, mvfg];
+    let generators = [dlss, fsr, xess, mvfg, anr];
     // The order of `default_generator`, after XeSS when it presents.
     let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter().find(|&b| generators[b as usize].is_ok());
     Live { generators, auto, ..Live::default() }
@@ -259,7 +267,7 @@ pub fn live() -> Live {
         },
         running: OBSERVED.get(),
         upscaling: crate::dlss::on(),
-        ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), offered(Generator::Mvfg), xess)
+        ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), [offered(Generator::Mvfg), offered(Generator::Anr)], xess)
     }
 }
 
@@ -268,7 +276,7 @@ mod tests {
     use super::*;
 
     const IDLE: Xess = Xess::Idle { installed: true };
-    const MVFG: Result<u32, Blocked> = Ok(1);
+    const MVFG: [Result<u32, Blocked>; 2] = [Ok(1), Err(Blocked::NotInstalled)];
 
     #[test]
     fn auto_resolves_only_to_a_generator_that_can_run() {
@@ -382,7 +390,7 @@ mod tests {
 
     #[test]
     fn the_settings_numbers_name_the_same_generators() {
-        for (value, backend) in [(1.0, Backend::Dlss), (2.0, Backend::Fsr), (3.0, Backend::Xess), (4.0, Backend::Mvfg)] {
+        for (value, backend) in [(1.0, Backend::Dlss), (2.0, Backend::Fsr), (3.0, Backend::Xess), (4.0, Backend::Mvfg), (5.0, Backend::Anr)] {
             assert_eq!(Backend::from_setting(value), Some(backend));
             assert_eq!(backend.setting(), value);
         }

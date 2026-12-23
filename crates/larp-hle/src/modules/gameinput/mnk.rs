@@ -2703,8 +2703,18 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.stick = [0.0; 2];
         m.pos_stick = [0.0; 2];
         m.pos_mode = 0;
-        m.centered = false;
-        m.last = Some(now);
+        if crate::mouselook::raw_seen() {
+            m.centered = false;
+            m.last = Some(now);
+        } else if elapsed >= Duration::from_millis(8) {
+            let displacement = recenter(hwnd, m.centered);
+            let moved = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
+            m.centered = displacement.is_some();
+            m.last = Some(now);
+            if crate::mouselook::cursor_moved(moved) {
+                crate::mouselook::add_cursor(moved);
+            }
+        }
     } else if positional_stick {
         if m.pos_mode != pos_mode {
             m.pos_stick = [0.0; 2];
@@ -2714,7 +2724,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
                 let _ = crate::mouselook::take_stick_delta();
             }
         }
-        let delta = if crate::mouselook::installed() {
+        let delta = if crate::mouselook::installed() && crate::mouselook::raw_seen() {
             crate::mouselook::take_stick_delta()
         } else if elapsed >= Duration::from_millis(8) {
             let displacement = recenter(hwnd, m.centered);

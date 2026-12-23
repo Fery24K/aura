@@ -75,6 +75,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 mod mvfg;
+mod anr;
 pub mod capture;
 pub mod console;
 pub mod copyback;

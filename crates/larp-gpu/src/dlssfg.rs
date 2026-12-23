@@ -134,10 +134,12 @@ pub enum Generator {
     Fsr,
     /// From the title's motion vectors, by passes of ours ([`crate::mvfg`]).
     Mvfg,
+    /// By a neural network, a library the launcher downloads ([`crate::anr`]).
+    Anr,
 }
 
 impl Generator {
-    const ALL: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg];
+    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Anr];
 
     /// The layer shows its frames ([`Presenting`]), not Streamline.
     fn shown_by_us(self) -> bool {
@@ -153,6 +155,7 @@ impl Generator {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
+            Generator::Anr => "ANR FG",
         }
     }
 }
@@ -161,12 +164,12 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 4 MVFG, 0 the default.
+/// 4 MVFG, 5 ANR FG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, Refusal>>; 3] = [const { OnceLock::new() }; 3];
+static OFFERED: [OnceLock<Result<u32, Refusal>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -174,7 +177,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -234,7 +237,7 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
         Generator::Dlss => offered.max(said).min(MOST_GENERATED),
-        Generator::Fsr | Generator::Mvfg => offered,
+        Generator::Fsr | Generator::Mvfg | Generator::Anr => offered,
     }
 }
 
@@ -245,6 +248,7 @@ fn chosen() -> Generator {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         4 => Generator::Mvfg,
+        5 => Generator::Anr,
         _ => default_generator(),
     }
 }
@@ -474,6 +478,7 @@ pub fn prepare() -> Vec<String> {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
                 Generator::Mvfg => available_mvfg(),
+                Generator::Anr => available_anr(),
             })
             .clone();
         let name = generator.name();
@@ -482,7 +487,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Anr => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -549,6 +554,15 @@ fn available_mvfg() -> Result<u32, Refusal> {
         return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
     Ok(crate::mvfg::MOST)
+}
+
+/// As [`available_mvfg`], where its library is there. It is loaded when a feature is first made: it follows the
+/// queues of the card from then on, which a run that does not use it has no part in.
+fn available_anr() -> Result<u32, Refusal> {
+    if !crate::anr::installed() {
+        return Err(Refusal { blocked: Blocked::NotInstalled, why: "no anr\\nvngx_dlssg.dll beside aura.exe".to_owned() });
+    }
+    available_mvfg().map(|_| crate::anr::MOST)
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -669,7 +683,7 @@ fn carry_reset<T>(
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static GENERATED_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU64 = AtomicU64::new(0);
@@ -679,7 +693,7 @@ static UNDELIVERED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -1284,6 +1298,7 @@ struct Feature {
 enum Of {
     Fsr(crate::fsrfg::Context),
     Mvfg(crate::mvfg::Context),
+    Anr(crate::anr::Context),
 }
 
 /// One of our pictures to show.
@@ -1783,8 +1798,8 @@ fn ours() -> Generator {
     running().filter(|g| g.shown_by_us()).unwrap_or(Generator::Fsr)
 }
 
-/// Makes the generator's context for `made`.
-fn make_feature(made: Made) -> Option<Feature> {
+/// Makes the generator's context for `made`, on an open list of ours.
+fn make_feature(made: Made, list: &ID3D12GraphicsCommandList) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the context takes of the card is in no pool of the account:
@@ -1801,6 +1816,11 @@ fn make_feature(made: Made) -> Option<Feature> {
             .ok_or_else(|| "no host device".to_owned())
             .and_then(|host| crate::mvfg::Context::make(&host.device, size, format, render))
             .map(Of::Mvfg)
+    } else if made.generator == Generator::Anr {
+        crate::host::host()
+            .ok_or_else(|| "no host device".to_owned())
+            .and_then(|host| crate::anr::Context::make(&host.device, list, size, format, render))
+            .map(Of::Anr)
     } else {
         crate::fsrfg::Context::make(size, format, render, made.flags).map(Of::Fsr)
     };
@@ -1825,6 +1845,7 @@ fn make_feature(made: Made) -> Option<Feature> {
             (context.provider.as_str(), context.memory)
         }
         Of::Mvfg(context) => ("ours", context.memory),
+        Of::Anr(_) => ("its maker's", 0),
     };
     tracing::info!(
         picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -2134,7 +2155,7 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
-    let wanted = if generator == Generator::Mvfg {
+    let wanted = if matches!(generator, Generator::Mvfg | Generator::Anr) {
         Made { generator, picture, render: inputs.vectors_size, flags: 0 }
     } else {
         let flags = crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format);
@@ -2154,9 +2175,14 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
-    let ran = p.run(host, |list| {
+    let p_earlier = p.earlier;
+    let to_show = |pictures: &Pictures| -> Vec<_> {
+        let shown = |g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST);
+        pictures.generated.iter().map(shown).collect()
+    };
+    let mut ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(wanted).map(Arc::new));
+            made = Some(make_feature(wanted, list).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -2216,7 +2242,7 @@ pub(crate) fn present(
                         };
                         context.generate(list, &frame)
                     }
-                    Of::Mvfg(context) => {
+                    Of::Mvfg(_) | Of::Anr(_) => {
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -2230,20 +2256,39 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        context.generate(&host.device, list, &frame)
+                        match &feature.of {
+                            Of::Anr(context) => {
+                                let before = p_earlier.as_ref().filter(|_| !reset).unwrap_or(&view);
+                                let camera = crate::anr::Camera {
+                                    to_clip: single(&view.to_clip),
+                                    from_clip: single(&view.from_clip),
+                                    to_previous: single(&view.clip_to_clip_of(before)),
+                                    from_previous: single(&before.clip_to_clip_of(&view)),
+                                    axes: [right, up, forward, position],
+                                    fov: view.fov,
+                                    aspect: view.aspect,
+                                    jitter: inputs.jitter,
+                                };
+                                context.generate(list, &frame, &camera)
+                            }
+                            Of::Mvfg(context) => context.generate(&host.device, list, &frame),
+                            Of::Fsr(_) => unreachable!(),
+                        }
                     }
                 }
                 .err();
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                if generator != Generator::Anr {
+                    list.ResourceBarrier(&to_show(&pictures));
+                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if ran && generator == Generator::Anr && feature.is_some() {
+        // Its library writes the picture behind the list, in the state the list left it in.
+        // SAFETY: an open list of ours, and our pictures as that list left them.
+        ran = p.run(host, |list| unsafe { list.ResourceBarrier(&to_show(&pictures)) });
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
@@ -2268,7 +2313,7 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2311,7 +2356,12 @@ pub(crate) fn present(
     }
     p.waiting = Some(due);
     // Before the pacer can take the kept picture and find its present failed.
-    OBSERVED.shown(if generator == Generator::Mvfg { Backend::Mvfg } else { Backend::Fsr }, each + 1);
+    let backend = match generator {
+        Generator::Mvfg => Backend::Mvfg,
+        Generator::Anr => Backend::Anr,
+        _ => Backend::Fsr,
+    };
+    OBSERVED.shown(backend, each + 1);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2951,8 +3001,9 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg] = Generator::ALL.map(|g| g.index());
+    let [dlss, fsr, mvfg, anr] = Generator::ALL.map(|g| g.index());
     tracing::debug!(generated = take(&GENERATED[mvfg]), failed = take(&FAILED[mvfg]), "MVFG frames");
+    tracing::debug!(generated = take(&GENERATED[anr]), failed = take(&FAILED[anr]), "ANR FG frames");
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
     tracing::debug!(?fsr_holds, ?dlss_holds, attempts = take(&ATTEMPTS), successes = presented,
         generated_successes = take(&GENERATED_PRESENTED), statuses = take(&STATUS),

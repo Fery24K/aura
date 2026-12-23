@@ -757,7 +757,7 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     std::fs::write(&s.path, "[picture]\nframe_generation = default\nframe_generator = default\n").unwrap();
     let two = Cap { most: 2, known: true };
     s.menu.frame_gen = Live {
-        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup), Err(Blocked::NoUpscaler)],
+        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup), Err(Blocked::NoUpscaler), Err(Blocked::NotInstalled)],
         auto: Some(larp_gpu::dlssfg::Backend::Fsr),
         upscaling: true,
         ..Live::default()

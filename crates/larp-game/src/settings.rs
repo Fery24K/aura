@@ -526,6 +526,10 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
+            c("1152x648", size(1152, 648)),
+            c("1024x576", size(1024, 576)),
+            c("960x540", size(960, 540)),
+            c("640x360", size(640, 360)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -723,9 +727,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames. DLSS: RTX 40/50 or the unlocker. FSR and MVFG: 2x on any card, at once. XeSS: 2x, from the next start.",
+        about: "What generates the pictures between the title's frames. DLSS: RTX 40/50 or the unlocker. FSR, MVFG and ANR (the launcher downloads it): 2x on any card, at once. XeSS: 2x, from the next start.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0), c("anr", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -1274,7 +1278,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(w * 10 == h * 16 || w * 9 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

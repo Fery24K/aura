@@ -155,6 +155,12 @@ static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
 static RAW_DELTA: LookMotion = LookMotion::new();
 static STICK_DELTA: AtomicPair = AtomicPair::new();
+static RAW_SEEN: AtomicBool = AtomicBool::new(false);
+/// When the mouse was last captured (µs since start; 0: never).
+static CAPTURED_US: AtomicU64 = AtomicU64::new(0);
+/// Pixels the cursor moved with no raw packet, and how many prove that none comes.
+static CURSOR_WAY: AtomicU32 = AtomicU32::new(0);
+const CURSOR_PROOF: u32 = 200;
 /// When the look last ran (µs since start), and the block, engine tick (ms),
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
@@ -450,8 +456,10 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
     if LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
         return true;
     }
+    // A look that never ran counts from the capture: the stick must not wait for it forever.
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+    let since = if last == 0 { CAPTURED_US.load(Ordering::Relaxed) } else { last };
+    since != 0 && now_us().saturating_sub(since) >= MINIGAME_LOCK_US
 }
 
 fn discard_raw() {
@@ -499,6 +507,9 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let on = on && !crate::modules::gameinput::mnk::menu_open();
     let was = CAPTURED.swap(on, Ordering::Relaxed);
+    if on && !was {
+        CAPTURED_US.store(now_us(), Ordering::Relaxed);
+    }
     if !on {
         discard_raw();
         STICK_DELTA.clear();
@@ -522,6 +533,38 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
         ClipCursor(&clip);
     }
+}
+
+/// Whether raw input has moved the mouse in this run.
+pub(crate) fn raw_seen() -> bool {
+    RAW_SEEN.load(Ordering::Relaxed)
+}
+
+/// The cursor's way from the window's middle, while [`raw_seen`] is false: turns the camera
+/// once the cursor has clearly moved with no raw packet, as when another program took the raw
+/// input at the start or the mouse only reports absolute positions. `true`: it does now.
+pub(crate) fn cursor_moved([dx, dy]: [i32; 2]) -> bool {
+    if raw_seen() || (dx == 0 && dy == 0) {
+        return false;
+    }
+    let step = dx.saturating_abs().saturating_add(dy.saturating_abs()) as u32;
+    let before = CURSOR_WAY.load(Ordering::Relaxed);
+    let way = before.saturating_add(step).min(CURSOR_PROOF);
+    CURSOR_WAY.store(way, Ordering::Relaxed);
+    if way < CURSOR_PROOF {
+        return false;
+    }
+    if before < CURSOR_PROOF {
+        tracing::warn!("mouse aiming: no raw mouse input arrives while the cursor moves; the cursor turns the camera");
+    }
+    crate::vehicle::note_mouse_motion();
+    crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+    true
+}
+
+/// [`cursor_moved`]'s motion for the look.
+pub(crate) fn add_cursor([dx, dy]: [i32; 2]) {
+    RAW_DELTA.add(dx, dy, now_us());
 }
 
 fn raw_thread_enabled() -> bool {
@@ -855,6 +898,7 @@ fn raw_input(lparam: isize) {
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            RAW_SEEN.store(true, Ordering::Relaxed);
             crate::vehicle::note_mouse_motion();
         }
         // Require at least 4 raw counts in a single packet so nudging the desk
@@ -2133,6 +2177,22 @@ mod tests {
         assert!(!share_latched(0x1000, 0x2000, 10_000, 43_333, 500, 533));
         // Stale (> 50 ms) never shares even if engine clock paused.
         assert!(!share_latched(0x1000, 0x2000, 10_000, 70_000, 500, 500));
+    }
+
+    #[test]
+    fn the_cursor_turns_the_camera_only_when_no_raw_input_ever_came() {
+        use super::{CURSOR_WAY, Ordering, RAW_SEEN, cursor_moved};
+        let seen = RAW_SEEN.swap(false, Ordering::Relaxed);
+        CURSOR_WAY.store(0, Ordering::Relaxed);
+        assert!(!cursor_moved([0, 0]));
+        assert!(!cursor_moved([-150, 20]));
+        assert!(cursor_moved([30, 0]));
+        assert!(cursor_moved([1, 0]));
+        assert!(!cursor_moved([0, 0]));
+        RAW_SEEN.store(true, Ordering::Relaxed);
+        assert!(!cursor_moved([500, 500]));
+        CURSOR_WAY.store(0, Ordering::Relaxed);
+        RAW_SEEN.store(seen, Ordering::Relaxed);
     }
 
     #[test]

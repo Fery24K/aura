@@ -588,20 +588,34 @@ impl Context {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::core::Interface;
 
-    const W: usize = 256;
-    const H: usize = 128;
+    const W: usize = 640;
+    const H: usize = 360;
     const PITCH: usize = W * 4;
     const HALF: usize = 16;
 
-    /// Frames of a textured picture that moves 16 pixels to the right: the one generated between two is the
-    /// picture moved by 8. After a reset it is the second frame itself.
     #[test]
     fn the_frame_between_two_is_half_way() {
+        let mut context = None;
+        half_way(3, |device, list, frame| {
+            let context: &mut Option<Context> = &mut context;
+            if context.is_none() {
+                *context = Some(Context::make(device, frame.size, frame.format, frame.render)?);
+            }
+            context.as_ref().unwrap().generate(device, list, frame)
+        });
+    }
+
+    /// Frames of a textured picture that moves 16 pixels to the right: the one `generate` makes between two is the
+    /// picture moved by 8, no more than `most` of 255 off. After a reset it is the second frame itself.
+    pub(crate) fn half_way(
+        most: u32,
+        mut generate: impl FnMut(&ID3D12Device, &ID3D12GraphicsCommandList, &Frame) -> Result<(), String>,
+    ) {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain creations on a device of the test's own, each run waited for before its memory is used again.
         unsafe {
@@ -700,7 +714,6 @@ mod tests {
             fill(&mut run, &depth, DXGI_FORMAT_R32_FLOAT, &|_, _| 0.02f32.to_bits());
             // From the newer frame back to the older: 16 pixels to the left (-16.0 as a half float).
             fill(&mut run, &vectors, DXGI_FORMAT_R16G16_FLOAT, &|_, _| 0xcc00);
-            let context = Context::make(&device, size, colour, size).unwrap();
             let step = HALF as i32;
             for (moved, reset, expected) in [(0, false, 0), (step, false, step / 2), (2 * step, false, step + step / 2), (3 * step, true, 3 * step)] {
                 fill(&mut run, &picture, colour, &scene(moved));
@@ -717,7 +730,9 @@ mod tests {
                     depth_inverted: true,
                     reset,
                 };
-                context.generate(&device, &list, &frame).unwrap();
+                generate(&device, &list, &frame).unwrap();
+                // (ANR FG writes its picture once the list has run.)
+                run();
                 list.ResourceBarrier(&[transition(&output, written, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyTextureRegion(&in_buffer(&back, colour), 0, 0, 0, &whole(&output), None);
                 list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, written)]);
@@ -725,18 +740,21 @@ mod tests {
                 let mut at = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut at)).unwrap();
                 // Away from the sides, where one of the two frames has nothing.
-                let mut worst = 0;
+                let (mut worst, mut all, mut n) = (0, 0u64, 0u64);
                 for y in 8..H - 8 {
                     for x in 2 * HALF..W - 2 * HALF {
                         let (got, want) = (at.cast::<u32>().add(y * W + x).read(), scene(expected)(x, y));
                         for c in [0, 8, 16] {
-                            worst = worst.max((got >> c & 255).abs_diff(want >> c & 255));
+                            let off = (got >> c & 255).abs_diff(want >> c & 255);
+                            worst = worst.max(off);
+                            all += u64::from(off);
+                            n += 1;
                         }
                     }
                 }
                 back.Unmap(0, None);
-                println!("moved {moved}: at most {worst} of 255 off");
-                assert!(worst <= 3, "moved {moved}: {worst}");
+                println!("moved {moved}: at most {worst} of 255 off, {:.2} on average", all as f64 / n as f64);
+                assert!(worst <= most, "moved {moved}: {worst}");
             }
         }
     }

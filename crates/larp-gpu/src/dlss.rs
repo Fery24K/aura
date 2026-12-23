@@ -561,7 +561,7 @@ pub(crate) struct Layout {
     name: &'static str,
 }
 
-const LAYOUTS: [Layout; 2] = [
+pub(crate) const LAYOUTS: [Layout; 2] = [
     Layout {
         set_u32: 4,
         set_i32: 3,
@@ -732,7 +732,7 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A UTF-16 string, terminated.
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -795,7 +795,7 @@ fn load_core() -> Result<(usize, String), String> {
     Err(format!("no NGX core ({})", tried.join(", ")))
 }
 
-fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
+pub(crate) fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {

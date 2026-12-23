@@ -153,7 +153,7 @@ fn limit(live: &Live, c: Choice) -> Report {
         return Report::default();
     }
     let why = match (backend, live.dlss_stack) {
-        (Backend::Fsr | Backend::Mvfg, _) => format!("{} supports up to {most}x.", backend.name()),
+        (Backend::Fsr | Backend::Mvfg | Backend::Anr, _) => format!("{} supports up to {most}x.", backend.name()),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
@@ -189,7 +189,7 @@ fn reason(backend: Backend, why: Blocked) -> String {
              INT8 in the launcher, then restart the game."
         ),
         Blocked::NotInstalled => {
-            format!("{name} frame generation is not installed. Install it under System in the launcher, then restart the game.")
+            format!("{name} frame generation is not installed. Install it from the launcher's home page, then restart the game.")
         }
         Blocked::RequiresNvidia => format!("{name} needs an NVIDIA RTX GPU."),
         Blocked::Stopped => format!("{name} stopped after repeated errors. Restart the game to try it again."),
@@ -225,7 +225,7 @@ mod tests {
     const FOUR: Cap = Cap { most: 4, known: true };
 
     fn session(dlss: Result<Cap, Blocked>, fsr: Result<Cap, Blocked>, xess: Result<Cap, Blocked>) -> Live {
-        let generators = [dlss, fsr, xess, Err(Blocked::NoUpscaler)];
+        let generators = [dlss, fsr, xess, Err(Blocked::NoUpscaler), Err(Blocked::NotInstalled)];
         let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter()
             .find(|&b| generators[b as usize].is_ok());
         Live { generators, auto, upscaling: true, ..Live::default() }
