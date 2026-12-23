@@ -601,7 +601,7 @@ pub(crate) mod tests {
     #[test]
     fn the_frame_between_two_is_half_way() {
         let mut context = None;
-        half_way(3, |device, list, frame| {
+        half_way(3, 1, 0, |device, list, frame| {
             let context: &mut Option<Context> = &mut context;
             if context.is_none() {
                 *context = Some(Context::make(device, frame.size, frame.format, frame.render)?);
@@ -610,10 +610,13 @@ pub(crate) mod tests {
         });
     }
 
-    /// Frames of a textured picture that moves 16 pixels to the right: the one `generate` makes between two is the
-    /// picture moved by 8, no more than `most` of 255 off. After a reset it is the second frame itself.
+    /// Frames of a textured picture that moves 16 pixels to the right (`axis` 0) or down (1): the one `generate` makes
+    /// between two is the picture moved by 8, no more than `most` of 255 off. After a reset it is the second frame
+    /// itself. The depth and the vectors have one texel to `coarse` pixels.
     pub(crate) fn half_way(
         most: u32,
+        coarse: usize,
+        axis: usize,
         mut generate: impl FnMut(&ID3D12Device, &ID3D12GraphicsCommandList, &Frame) -> Result<(), String>,
     ) {
         let mut device: Option<ID3D12Device> = None;
@@ -660,16 +663,17 @@ pub(crate) mod tests {
             };
             let (up, back) = (buffer(D3D12_HEAP_TYPE_UPLOAD), buffer(D3D12_HEAP_TYPE_READBACK));
             let size = [W as u32, H as u32];
-            let texture = |format, flags, state| {
+            let small = [(W / coarse) as u32, (H / coarse) as u32];
+            let texture = |size, format, flags, state| {
                 make_resource(&device, &texture_desc(size, format, flags), state, "a texture").unwrap()
             };
             let colour = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let picture = texture(colour, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
-            let depth = texture(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
-            let vectors = texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
+            let picture = texture(size, colour, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
+            let depth = texture(small, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
+            let vectors = texture(small, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, HISTORY_REST);
             let written = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            let output = texture(colour, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, written);
-            let in_buffer = |resource: &ID3D12Resource, format| D3D12_TEXTURE_COPY_LOCATION {
+            let output = texture(size, colour, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, written);
+            let in_buffer = |resource: &ID3D12Resource, size: [u32; 2], format| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -690,33 +694,35 @@ pub(crate) mod tests {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            let fill = |run: &mut dyn FnMut(), to: &ID3D12Resource, format, texel: &dyn Fn(usize, usize) -> u32| {
+            let fill = |run: &mut dyn FnMut(), to: &ID3D12Resource, size: [u32; 2], format, texel: &dyn Fn(usize, usize) -> u32| {
                 let mut at = std::ptr::null_mut();
                 up.Map(0, None, Some(&mut at)).unwrap();
-                for y in 0..H {
-                    for x in 0..W {
+                for y in 0..size[1] as usize {
+                    for x in 0..size[0] as usize {
                         at.cast::<u32>().add(y * W + x).write(texel(x, y));
                     }
                 }
                 up.Unmap(0, None);
                 list.ResourceBarrier(&[transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyTextureRegion(&whole(to), 0, 0, 0, &in_buffer(&up, format), None);
+                list.CopyTextureRegion(&whole(to), 0, 0, 0, &in_buffer(&up, size, format), None);
                 list.ResourceBarrier(&[transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST)]);
                 run();
             };
             // Soft stripes, 90 pixels from one to the next, so a wrong place shows.
             let scene = |moved: i32| {
                 move |x: usize, y: usize| {
-                    let v = (128.0 + 100.0 * ((x as i32 - moved) as f32 * 0.07).sin()) as u32;
-                    v | (y as u32) << 8 | (255 - v) << 16 | 0xff00_0000
+                    let (along, across) = if axis == 0 { (x, y) } else { (y, x / 4) };
+                    let v = (128.0 + 100.0 * ((along as i32 - moved) as f32 * 0.07).sin()) as u32;
+                    v | (across as u32) << 8 | (255 - v) << 16 | 0xff00_0000
                 }
             };
-            fill(&mut run, &depth, DXGI_FORMAT_R32_FLOAT, &|_, _| 0.02f32.to_bits());
-            // From the newer frame back to the older: 16 pixels to the left (-16.0 as a half float).
-            fill(&mut run, &vectors, DXGI_FORMAT_R16G16_FLOAT, &|_, _| 0xcc00);
+            fill(&mut run, &depth, small, DXGI_FORMAT_R32_FLOAT, &|_, _| 0.02f32.to_bits());
+            // From the newer frame back to the older, in texels of the vectors: -16.0 or -8.0 as a half float.
+            let back_by = if coarse == 1 { 0xcc00 } else { 0xc800 };
+            fill(&mut run, &vectors, small, DXGI_FORMAT_R16G16_FLOAT, &|_, _| back_by << (16 * axis));
             let step = HALF as i32;
             for (moved, reset, expected) in [(0, false, 0), (step, false, step / 2), (2 * step, false, step + step / 2), (3 * step, true, 3 * step)] {
-                fill(&mut run, &picture, colour, &scene(moved));
+                fill(&mut run, &picture, size, colour, &scene(moved));
                 let frame = Frame {
                     depth: &depth,
                     vectors: &vectors,
@@ -724,7 +730,7 @@ pub(crate) mod tests {
                     outputs: std::slice::from_ref(&output),
                     size,
                     format: colour,
-                    render: size,
+                    render: small,
                     vectors_scale: [1.0; 2],
                     planes: [0.1, 5000.0],
                     depth_inverted: true,
@@ -734,14 +740,14 @@ pub(crate) mod tests {
                 // (ANR FG writes its picture once the list has run.)
                 run();
                 list.ResourceBarrier(&[transition(&output, written, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                list.CopyTextureRegion(&in_buffer(&back, colour), 0, 0, 0, &whole(&output), None);
+                list.CopyTextureRegion(&in_buffer(&back, size, colour), 0, 0, 0, &whole(&output), None);
                 list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, written)]);
                 run();
                 let mut at = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut at)).unwrap();
                 // Away from the sides, where one of the two frames has nothing.
                 let (mut worst, mut all, mut n) = (0, 0u64, 0u64);
-                for y in 8..H - 8 {
+                for y in 2 * HALF..H - 2 * HALF {
                     for x in 2 * HALF..W - 2 * HALF {
                         let (got, want) = (at.cast::<u32>().add(y * W + x).read(), scene(expected)(x, y));
                         for c in [0, 8, 16] {
@@ -753,7 +759,7 @@ pub(crate) mod tests {
                     }
                 }
                 back.Unmap(0, None);
-                println!("moved {moved}: at most {worst} of 255 off, {:.2} on average", all as f64 / n as f64);
+                println!("axis {axis}, 1/{coarse}, moved {moved}: at most {worst} of 255 off, {:.2} on average", all as f64 / n as f64);
                 assert!(worst <= most, "moved {moved}: {worst}");
             }
         }

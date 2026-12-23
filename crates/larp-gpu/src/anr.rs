@@ -232,6 +232,8 @@ pub(crate) struct Camera {
     pub fov: f32,
     pub aspect: f32,
     pub jitter: [f32; 2],
+    /// The part of the depth texture in use: the vectors can have the output's size, the depth never does.
+    pub depth: [u32; 2],
 }
 
 /// The library's feature, made for one size of picture.
@@ -336,8 +338,8 @@ impl Context {
             (c"DLSSG.BackbufferSubrectHeight", f.size[1]),
             (c"DLSSG.DepthSubrectBaseX", 0),
             (c"DLSSG.DepthSubrectBaseY", 0),
-            (c"DLSSG.DepthSubrectWidth", f.render[0]),
-            (c"DLSSG.DepthSubrectHeight", f.render[1]),
+            (c"DLSSG.DepthSubrectWidth", camera.depth[0]),
+            (c"DLSSG.DepthSubrectHeight", camera.depth[1]),
             (c"DLSSG.MVecsSubrectBaseX", 0),
             (c"DLSSG.MVecsSubrectBaseY", 0),
             (c"DLSSG.MVecsSubrectWidth", f.render[0]),
@@ -402,7 +404,7 @@ mod tests {
             return;
         }
         let one = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let camera = Camera {
+        let mut camera = Camera {
             to_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.7778, 0.0, 0.0], [0.0, 0.0, 0.00002, -1.0], [0.0, 0.0, 0.1, 0.0]],
             from_clip: [[1.0, 0.0, 0.0, 0.0], [0.0, 0.5625, 0.0, 0.0], [0.0, 0.0, 0.0, 10.0], [0.0, 0.0, -1.0, 0.0002]],
             to_previous: one,
@@ -411,14 +413,18 @@ mod tests {
             fov: 1.0247,
             aspect: 1.7778,
             jitter: [0.0; 2],
+            depth: [0; 2],
         };
-        let mut context = None;
-        crate::mvfg::tests::half_way(12, |device, list, frame| {
-            let context: &mut Option<Context> = &mut context;
-            if context.is_none() {
-                *context = Some(Context::make(device, list, frame.size, frame.format, frame.render)?);
-            }
-            context.as_ref().unwrap().generate(list, frame, &camera)
-        });
+        for (coarse, axis) in [(1, 0), (2, 0), (2, 1)] {
+            let mut context = None;
+            crate::mvfg::tests::half_way(12, coarse, axis, |device, list, frame| {
+                let context: &mut Option<Context> = &mut context;
+                if context.is_none() {
+                    *context = Some(Context::make(device, list, frame.size, frame.format, frame.render)?);
+                }
+                camera.depth = frame.render;
+                context.as_ref().unwrap().generate(list, frame, &camera)
+            });
+        }
     }
 }

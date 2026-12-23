@@ -2178,7 +2178,8 @@ pub(crate) fn present(
     let p_earlier = p.earlier;
     let to_show = |pictures: &Pictures| -> Vec<_> {
         let shown = |g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST);
-        pictures.generated.iter().map(shown).collect()
+        let kept = transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST);
+        pictures.generated.iter().map(shown).chain([kept]).collect()
     };
     let mut ran = p.run(host, |list| {
         if feature.is_none() {
@@ -2268,6 +2269,7 @@ pub(crate) fn present(
                                     fov: view.fov,
                                     aspect: view.aspect,
                                     jitter: inputs.jitter,
+                                    depth: inputs.render,
                                 };
                                 context.generate(list, &frame, &camera)
                             }
@@ -2280,14 +2282,20 @@ pub(crate) fn present(
                 if generator != Generator::Anr {
                     list.ResourceBarrier(&to_show(&pictures));
                 }
+            } else {
+                let back = transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST);
+                list.ResourceBarrier(&[back]);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     if ran && generator == Generator::Anr && feature.is_some() {
-        // Its library writes the picture behind the list, in the state the list left it in.
+        // Its library works behind the list, on our pictures in the states the list left them in.
         // SAFETY: an open list of ours, and our pictures as that list left them.
         ran = p.run(host, |list| unsafe { list.ResourceBarrier(&to_show(&pictures)) });
+        if !ran && let Some(left) = p.pictures.take() {
+            // Not in their state of rest: made anew for whoever is next.
+            p.retire(Box::new(left));
+        }
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
