@@ -4,7 +4,7 @@
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
 //! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
+//! at [`HEAP`] the driver's heap for shaders is larger, and without it
 //! the title under the layer is reported to crash on that driver. Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
@@ -15,7 +15,9 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
+//! - The setting is made exactly that value, never added to the one the
+//!   profile has: with 0x80000000 there, players' cards ended at 0xc0000000.
+//!   The database is
 //!   saved only when the profile or the value changed: every start after
 //!   the first reads and writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
@@ -50,9 +52,9 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting and the value it is given (1024 MiB).
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const HEAP: u32 = 0x4000_0000;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -249,7 +251,7 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+/// Has [`HEAP`] in the setting of this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
@@ -309,7 +311,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = HEAP;
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -329,16 +331,16 @@ fn write(api: &Api) -> Result<Done, Refused> {
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
+    /// The value was in the profile already.
     Set(u32),
-    /// The bit was written.
+    /// The value was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
+/// Has the value in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
@@ -385,15 +387,15 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            wanted = format_args!("{HEAP:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `vodka.exe nvprofile` as administrator once, or set \
+             run `aura.exe nvprofile` as administrator once, or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            wanted = format_args!("{HEAP:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"
