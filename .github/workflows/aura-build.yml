@@ -1,0 +1,51 @@
+name: AURA Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [aura-optimasi]
+    paths-ignore:
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aura-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+      - name: Build aura.exe (release, x86-64-v3)
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          AURA_BUILD_ID: ${{ github.sha }}-${{ github.run_number }}
+        run: cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+      - name: Package artifact
+        run: |
+          New-Item -ItemType Directory -Force dist-aura | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\aura.exe dist-aura\
+          Copy-Item target\shader-replace dist-aura\shader-replace -Recurse
+          Copy-Item LICENSE, AURA-OPTIMASI.md dist-aura\
+          $hash = (Get-FileHash dist-aura\aura.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  aura.exe" | Set-Content dist-aura\SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem dist-aura -Recurse | Measure-Object | Select-Object Count
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aura-windows-${{ github.sha }}
+          path: dist-aura
+          if-no-files-found: error
